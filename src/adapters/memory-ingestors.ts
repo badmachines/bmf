@@ -107,9 +107,14 @@ function buildNeutralRedactedUrl(parsed: URL | null, rawUrl: string): string {
   return `https://redacted.invalid/redacted/${urlHash}`;
 }
 
+function skipSecretScan(text: string): SecretScanResult {
+  return { text, redactedCount: 0, matchedRules: [], dropped: false };
+}
+
 function sanitizeConversationUrl(
   rawUrl: string,
   mode: OnSecretMode = 'redact',
+  alreadyRedacted = false,
 ): { readonly url: string; readonly redactedCount: number } {
   let parsed: URL;
   try {
@@ -136,6 +141,10 @@ function sanitizeConversationUrl(
     parsed.username = '';
     parsed.password = '';
     redactedCount += 1;
+  }
+
+  if (alreadyRedacted) {
+    return { url: parsed.toString(), redactedCount };
   }
 
   const strippedUrl = parsed.toString();
@@ -298,7 +307,11 @@ function sanitizeIdentityField(
   rawValue: string,
   mode: OnSecretMode,
   fieldLabel: string,
+  alreadyRedacted = false,
 ): { readonly value: string; readonly redactedCount: number } {
+  if (alreadyRedacted) {
+    return { value: rawValue, redactedCount: 0 };
+  }
   const scan = scanSecretPatterns(rawValue, {
     mode: 'redact',
     style: 'tag',
@@ -355,15 +368,18 @@ function formatTrimmedToolOutput(text: string, headChars: number): string {
 function formatToolCallsSuffix(
   toolCalls: readonly NonNullable<StsMessage['toolCalls']>[number][],
   onSecret: OnSecretMode,
+  alreadyRedacted = false,
 ): { readonly suffix: string; readonly redactedCount: number; readonly dropped: boolean } {
+  const scanField = (value: string): SecretScanResult =>
+    alreadyRedacted ? skipSecretScan(value) : scanAndSanitizeSecrets(value, onSecret);
   let redactedCount = 0;
   const formatted: string[] = [];
   for (const call of toolCalls) {
-    const idScan = scanAndSanitizeSecrets(call.id, onSecret);
+    const idScan = scanField(call.id);
     if (idScan.dropped) {
       return { suffix: '', redactedCount: idScan.redactedCount, dropped: true };
     }
-    const nameScan = scanAndSanitizeSecrets(call.name, onSecret);
+    const nameScan = scanField(call.name);
     if (nameScan.dropped) {
       return {
         suffix: '',
@@ -371,7 +387,7 @@ function formatToolCallsSuffix(
         dropped: true,
       };
     }
-    const argsScan = scanAndSanitizeSecrets(call.arguments, onSecret);
+    const argsScan = scanField(call.arguments);
     if (argsScan.dropped) {
       return {
         suffix: '',
@@ -382,7 +398,7 @@ function formatToolCallsSuffix(
     let summaryPart = '';
     let summaryRedactions = 0;
     if (call.outputSummary !== undefined && call.outputSummary.length > 0) {
-      const summaryScan = scanAndSanitizeSecrets(call.outputSummary, onSecret);
+      const summaryScan = scanField(call.outputSummary);
       if (summaryScan.dropped) {
         return {
           suffix: '',
@@ -430,6 +446,9 @@ export function ingestStsJsonl(
   const onSecret: OnSecretMode = opts.onSecret ?? 'redact';
   const toolOutputHeadChars = opts.toolOutputHeadChars ?? DEFAULT_TOOL_OUTPUT_HEAD_CHARS;
   const dropReasoning = opts.dropReasoning ?? true;
+  const alreadyRedacted = opts.alreadyRedacted === true;
+  const scanField = (value: string, mode: OnSecretMode = onSecret): SecretScanResult =>
+    alreadyRedacted ? skipSecretScan(value) : scanAndSanitizeSecrets(value, mode);
 
   const lines = jsonlText.replaceAll('\r\n', '\n').split('\n');
   let header: StsSessionHeader | null = null;
@@ -493,7 +512,7 @@ export function ingestStsJsonl(
   let secretsRedacted = 0;
   let safeHeaderId: string | undefined;
   if (header?.id !== undefined) {
-    const idScan = sanitizeIdentityField(header.id, onSecret, 'header.id');
+    const idScan = sanitizeIdentityField(header.id, onSecret, 'header.id', alreadyRedacted);
     secretsRedacted += idScan.redactedCount;
     safeHeaderId = idScan.value;
   }
@@ -503,6 +522,7 @@ export function ingestStsJsonl(
       opts.conversationId,
       onSecret,
       'options.conversationId',
+      alreadyRedacted,
     );
     secretsRedacted += convScan.redactedCount;
     safeOptsConversationId = convScan.value;
@@ -514,6 +534,7 @@ export function ingestStsJsonl(
   const urlScan = sanitizeConversationUrl(
     opts.sourceUrl ?? `paperbox://sessions/${encodeURIComponent(externalId)}`,
     onSecret,
+    alreadyRedacted,
   );
   const sourceUrl = urlScan.url;
   secretsRedacted += urlScan.redactedCount;
@@ -531,7 +552,7 @@ export function ingestStsJsonl(
     }
 
     // Secret scan always runs BEFORE trimming so truncation never splits a secret token.
-    const contentScan = scanAndSanitizeSecrets(msg.content, onSecret);
+    const contentScan = scanField(msg.content);
     if (contentScan.dropped) {
       droppedTurns += 1;
       secretsRedacted += contentScan.redactedCount;
@@ -541,7 +562,7 @@ export function ingestStsJsonl(
     let toolCallsSuffix = '';
     let toolCallsRedacted = 0;
     if (msg.toolCalls !== undefined && msg.toolCalls.length > 0) {
-      const toolScan = formatToolCallsSuffix(msg.toolCalls, onSecret);
+      const toolScan = formatToolCallsSuffix(msg.toolCalls, onSecret, alreadyRedacted);
       if (toolScan.dropped) {
         droppedTurns += 1;
         secretsRedacted += contentScan.redactedCount + toolScan.redactedCount;
@@ -558,7 +579,7 @@ export function ingestStsJsonl(
 
     let reasoningRedacted = 0;
     if (!dropReasoning && msg.reasoningContent !== undefined && msg.reasoningContent.length > 0) {
-      const reasoningScan = scanAndSanitizeSecrets(msg.reasoningContent, onSecret);
+      const reasoningScan = scanField(msg.reasoningContent);
       if (reasoningScan.dropped) {
         droppedTurns += 1;
         secretsRedacted +=
@@ -576,7 +597,7 @@ export function ingestStsJsonl(
     const rawActor =
       msg.actor ??
       (msg.role === 'assistant' ? (msg.model ?? header?.harness ?? 'assistant') : msg.role);
-    const actorScan = scanAndSanitizeSecrets(rawActor, onSecret);
+    const actorScan = scanField(rawActor);
     if (actorScan.dropped) {
       droppedTurns += 1;
       secretsRedacted +=
@@ -588,7 +609,7 @@ export function ingestStsJsonl(
     let sanitizedModelId: string | undefined;
     let modelIdRedacted = 0;
     if (rawModelId !== undefined) {
-      const modelScan = scanAndSanitizeSecrets(rawModelId, onSecret);
+      const modelScan = scanField(rawModelId);
       if (modelScan.dropped) {
         droppedTurns += 1;
         secretsRedacted +=
@@ -604,7 +625,7 @@ export function ingestStsJsonl(
     }
 
     if (msg.toolCallId !== undefined) {
-      const toolCallIdScan = scanAndSanitizeSecrets(msg.toolCallId, onSecret);
+      const toolCallIdScan = scanField(msg.toolCallId);
       if (toolCallIdScan.dropped) {
         droppedTurns += 1;
         secretsRedacted +=
@@ -660,27 +681,27 @@ export function ingestStsJsonl(
   }
 
   const rawTitle = opts.title ?? header?.name ?? `STS session ${externalId}`;
-  const titleScan = scanAndSanitizeSecrets(rawTitle, 'redact');
+  const titleScan = scanField(rawTitle, 'redact');
   secretsRedacted += titleScan.redactedCount;
   const rawSummary = opts.summary ?? header?.summary ?? '';
-  const summaryScan = scanAndSanitizeSecrets(rawSummary, 'redact');
+  const summaryScan = scanField(rawSummary, 'redact');
   secretsRedacted += summaryScan.redactedCount;
 
   let sanitizedHarness: string | undefined;
   if (header?.harness !== undefined) {
-    const scan = scanAndSanitizeSecrets(header.harness, 'redact');
+    const scan = scanField(header.harness, 'redact');
     secretsRedacted += scan.redactedCount;
     sanitizedHarness = scan.text;
   }
   let sanitizedCwd: string | undefined;
   if (header?.cwd !== undefined) {
-    const scan = scanAndSanitizeSecrets(header.cwd, 'redact');
+    const scan = scanField(header.cwd, 'redact');
     secretsRedacted += scan.redactedCount;
     sanitizedCwd = scan.text;
   }
   let sanitizedModel: string | undefined;
   if (header?.model !== undefined) {
-    const scan = scanAndSanitizeSecrets(header.model, 'redact');
+    const scan = scanField(header.model, 'redact');
     secretsRedacted += scan.redactedCount;
     sanitizedModel = scan.text;
   }

@@ -72,6 +72,8 @@ import {
 export const MAX_INGEST_FILE_BYTES = DEFAULT_MAX_SIGNED_UPLOAD_BYTES;
 export const DEFAULT_INGEST_CONCURRENCY = 4;
 export const DEFAULT_INGEST_BATCH_SIZE = 20;
+/** Maximum raw on-disk byte budget staged into memory per ingest batch before packing. */
+export const DEFAULT_MAX_STAGING_BATCH_RAW_BYTES = 32 * 1024 * 1024;
 const HEAD_SCAN_BYTES = 64 * 1024;
 const DEFAULT_POLL_TIMEOUT_MS = 120_000;
 const INITIAL_POLL_DELAY_MS = 500;
@@ -356,6 +358,14 @@ export type FactoryIngestProgressEvent =
   | { readonly stage: 'discovering' }
   | { readonly stage: 'discovered'; readonly total: number }
   | { readonly stage: 'processing_start'; readonly total: number; readonly dryRun: boolean }
+  | {
+      readonly stage: 'status';
+      readonly completed: number;
+      readonly total: number;
+      readonly message: string;
+      readonly repo?: string;
+      readonly filePath?: string;
+    }
   | {
       readonly stage: 'file_done';
       readonly completed: number;
@@ -1593,12 +1603,51 @@ export async function fetchTenantRegisteredRepositories(params: {
   return scope.registeredRepos;
 }
 
+/**
+ * Partitions ingest candidates by BOTH item count and raw on-disk byte budget BEFORE staging
+ * files into memory (always emits at least 1 item per chunk so oversized single files progress).
+ */
+export function partitionIngestItemsByRawBytes<T extends { readonly rawSizeBytes: number }>(
+  items: readonly T[],
+  maxItems: number,
+  maxRawBytes: number = DEFAULT_MAX_STAGING_BATCH_RAW_BYTES,
+): readonly (readonly T[])[] {
+  const safeMaxItems = Math.max(1, Math.trunc(maxItems));
+  const safeMaxBytes = Math.max(1, Math.trunc(maxRawBytes));
+  const batches: T[][] = [];
+  let current: T[] = [];
+  let currentBytes = 0;
+
+  for (const item of items) {
+    if (
+      current.length > 0 &&
+      (current.length >= safeMaxItems || currentBytes + item.rawSizeBytes > safeMaxBytes)
+    ) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += item.rawSizeBytes;
+    if (current.length >= safeMaxItems || currentBytes >= safeMaxBytes) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
+
 interface RedactedTranscriptStageResult {
   readonly sha256: string;
   readonly sizeBytes: number;
   readonly compressedSizeBytes?: number;
   readonly tempFilePath?: string;
   readonly redactedText?: string;
+  readonly redactedByEdge: true;
 }
 
 /**
@@ -1610,8 +1659,13 @@ interface RedactedTranscriptStageResult {
  */
 export async function stageClientRedactedTranscript(
   sourceFilePath: string,
-  options: { readonly persistTempFile: boolean; readonly collectText?: boolean },
+  options: {
+    readonly persistTempFile: boolean;
+    readonly collectText?: boolean;
+    readonly signal?: AbortSignal;
+  },
 ): Promise<RedactedTranscriptStageResult> {
+  options.signal?.throwIfAborted();
   const hash = crypto.createHash('sha256');
   let sizeBytes = 0;
   let tempFilePath: string | undefined;
@@ -1636,8 +1690,16 @@ export async function stageClientRedactedTranscript(
   }
 
   const fileStream = fsSync.createReadStream(sourceFilePath);
+  const onAbort = (): void => {
+    fileStream.destroy(options.signal?.reason instanceof Error ? options.signal.reason : undefined);
+  };
+  options.signal?.addEventListener('abort', onAbort, { once: true });
   try {
-    for await (const redactedLine of redactLinesStream(fileStream, { stripImages: true })) {
+    for await (const redactedLine of redactLinesStream(fileStream, {
+      stripImages: true,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })) {
+      options.signal?.throwIfAborted();
       const chunkBuf = Buffer.from(redactedLine, 'utf8');
       hash.update(chunkBuf);
       sizeBytes += chunkBuf.length;
@@ -1661,12 +1723,14 @@ export async function stageClientRedactedTranscript(
         compressedSizeBytes: stat.size,
         tempFilePath,
         ...(options.collectText === true ? { redactedText: collectedParts.join('') } : {}),
+        redactedByEdge: true,
       };
     }
     return {
       sha256: hash.digest('hex'),
       sizeBytes,
       ...(options.collectText === true ? { redactedText: collectedParts.join('') } : {}),
+      redactedByEdge: true,
     };
   } catch (err) {
     fileStream.destroy();
@@ -1679,6 +1743,8 @@ export async function stageClientRedactedTranscript(
       await fs.unlink(tempFilePath).catch((): void => undefined);
     }
     throw err;
+  } finally {
+    options.signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -2007,6 +2073,7 @@ export async function runFactoryIngest(
   const dryRun = options.dryRun ?? false;
   const force = options.force ?? false;
   const noWait = options.noWait ?? false;
+  const isAborted = (): boolean => options.signal?.aborted === true;
   const includeOrgRepos = options.includeOrgRepos ?? false;
   const includeHomeSessions = options.includeHomeSessions ?? false;
   const archiveMode = options.archiveMode ?? 'parquet';
@@ -2135,6 +2202,27 @@ export async function runFactoryIngest(
           ...(options.harness === undefined ? {} : { harnessFilter: options.harness }),
           includeSubagents: options.includeSubagents ?? false,
         });
+  if (isAborted()) {
+    return {
+      ok: false,
+      cancelled: true,
+      ...(serverUrl === undefined ? {} : { serverUrl }),
+      dryRun,
+      force,
+      discovered: discoveredFiles.length,
+      counts: { ingested: 0, processing: 0, unchanged: 0, skipped: 0, failed: 0, dryRun: 0 },
+      skippedByReason: {},
+      totals: {
+        turnsIngested: 0,
+        factsWritten: 0,
+        edgesWritten: 0,
+        chunksPendingEmbedding: 0,
+        packsEmbeddingsDeferred: 0,
+      },
+      temporalWorkflowIds: [],
+      items: [],
+    };
+  }
   options.onProgress?.({ stage: 'discovered', total: discoveredFiles.length });
 
   const ledger = await loadIngestLedger(env, homeDir);
@@ -2165,6 +2253,9 @@ export async function runFactoryIngest(
 
   // Phase 1: fast metadata-only attribution & repo-allowlist filtering (zero redaction work, zero /tmp files).
   for (const item of discoveredFiles) {
+    if (isAborted()) {
+      break;
+    }
     if (isSensitiveTranscriptPath(item.filePath)) {
       preflightResults.push({
         filePath: item.filePath,
@@ -2337,6 +2428,27 @@ export async function runFactoryIngest(
   }
 
   // Interactive preview confirmation gate: runs before MCP connect or any redaction/upload work.
+  if (isAborted()) {
+    return {
+      ok: false,
+      cancelled: true,
+      ...(serverUrl === undefined ? {} : { serverUrl }),
+      dryRun,
+      force,
+      discovered: discoveredFiles.length,
+      counts: { ingested: 0, processing: 0, unchanged: 0, skipped: 0, failed: 0, dryRun: 0 },
+      skippedByReason: {},
+      totals: {
+        turnsIngested: 0,
+        factsWritten: 0,
+        edgesWritten: 0,
+        chunksPendingEmbedding: 0,
+        packsEmbeddingsDeferred: 0,
+      },
+      temporalWorkflowIds: [],
+      items: [],
+    };
+  }
   if (!dryRun && eligibleItems.length > 0 && options.confirmUpload !== undefined) {
     const preview = buildIngestPreview({
       ...(serverUrl === undefined ? {} : { serverUrl }),
@@ -2503,6 +2615,20 @@ export async function runFactoryIngest(
     });
     let completedItems = 0;
 
+    const emitStatus = (
+      message: string,
+      meta?: { readonly repo?: string; readonly filePath?: string },
+    ): void => {
+      options.onProgress?.({
+        stage: 'status',
+        completed: completedItems,
+        total: eligibleItems.length,
+        message,
+        ...(meta?.repo === undefined ? {} : { repo: meta.repo }),
+        ...(meta?.filePath === undefined ? {} : { filePath: meta.filePath }),
+      });
+    };
+
     const emitDone = (outcome: IngestFileItemResult): void => {
       completedItems += 1;
       options.onProgress?.({
@@ -2579,11 +2705,19 @@ export async function runFactoryIngest(
         const dryRunResults = await runWithBoundedConcurrency(
           eligibleItems,
           concurrency,
-          async ({ discovered, displayRepo, ledgerRepoKey }): Promise<IngestFileItemResult> => {
+          async ({ discovered, displayRepo, ledgerRepoKey }): Promise<IngestFileItemResult | undefined> => {
+            if (isAborted()) {
+              return undefined;
+            }
             let outcome: IngestFileItemResult;
             try {
+              emitStatus(`Redacting ${completedItems}/${eligibleItems.length}`, {
+                ...(displayRepo === undefined ? {} : { repo: displayRepo }),
+                filePath: discovered.filePath,
+              });
               const staged = await stageClientRedactedTranscript(discovered.filePath, {
                 persistTempFile: false,
+                ...(options.signal === undefined ? {} : { signal: options.signal }),
               });
               if (archiveMode === 'jwe_legacy' && staged.sizeBytes > MAX_INGEST_FILE_BYTES) {
                 outcome = {
@@ -2631,6 +2765,9 @@ export async function runFactoryIngest(
                 }
               }
             } catch (err) {
+              if (isAborted()) {
+                return undefined;
+              }
               outcome = {
                 filePath: discovered.filePath,
                 harness: discovered.harness,
@@ -2644,7 +2781,9 @@ export async function runFactoryIngest(
             return outcome;
           },
         );
-        processedResults.push(...dryRunResults);
+        processedResults.push(
+          ...dryRunResults.filter((entry): entry is IngestFileItemResult => entry !== undefined),
+        );
       } else {
         if (getMcpClientForTenant === undefined || serverUrl === undefined) {
           throw new PermanentFactoryError('MCP client failed to initialize for transcript ingest');
@@ -2702,14 +2841,22 @@ export async function runFactoryIngest(
               'Server does not advertise direct R2 Parquet archive capability (archive_unconfigured)',
             );
           }
-          for (let offset = 0; offset < repoItems.length; offset += batchSize) {
-            const chunk = repoItems.slice(offset, offset + batchSize);
+          const stagedChunks = partitionIngestItemsByRawBytes(
+            repoItems,
+            batchSize,
+            DEFAULT_MAX_STAGING_BATCH_RAW_BYTES,
+          );
+          for (const chunk of stagedChunks) {
+            if (isAborted()) {
+              break;
+            }
             const useR2Parquet = archiveMode === 'parquet';
 
             // Direct-to-R2 Zstd Parquet + CAS Blob path (zero 25 MiB cap, zero WorkOS Bearer token to R2).
             if (useR2Parquet && groupTenantId !== undefined) {
               const parquetCandidates: RedactedTranscriptForParquet[] = [];
               const entryByPath = new Map(chunk.map((c) => [c.discovered.filePath, c]));
+              let stagedInChunk = 0;
               await runWithBoundedConcurrency(
                 chunk,
                 concurrency,
@@ -2722,6 +2869,9 @@ export async function runFactoryIngest(
                   rawSizeBytes,
                   mtimeMs,
                 }): Promise<void> => {
+                  if (isAborted()) {
+                    return;
+                  }
                   let outcome: IngestFileItemResult | undefined;
                   try {
                     const existingEntry = ledger.entries[discovered.sessionId];
@@ -2756,10 +2906,19 @@ export async function runFactoryIngest(
                           : { conversationId: existingEntry.conversationId }),
                       };
                     } else {
+                      emitStatus(
+                        `Redacting ${completedItems}/${eligibleItems.length} (batch ${stagedInChunk + 1}/${chunk.length})`,
+                        {
+                          ...(displayRepo === undefined ? {} : { repo: displayRepo }),
+                          filePath: discovered.filePath,
+                        },
+                      );
                       const staged = await stageClientRedactedTranscript(discovered.filePath, {
                         persistTempFile: false,
                         collectText: true,
+                        ...(options.signal === undefined ? {} : { signal: options.signal }),
                       });
+                      stagedInChunk += 1;
                       if (
                         !force &&
                         existingEntry !== undefined &&
@@ -2810,10 +2969,21 @@ export async function runFactoryIngest(
                             ? {}
                             : { commitSha: discovered.commitSha }),
                           redactedText: staged.redactedText ?? '',
+                          redactedByEdge: staged.redactedByEdge,
                         });
+                        emitStatus(
+                          `Staged ${stagedInChunk}/${chunk.length} (${completedItems}/${eligibleItems.length} done)`,
+                          {
+                            ...(displayRepo === undefined ? {} : { repo: displayRepo }),
+                            filePath: discovered.filePath,
+                          },
+                        );
                       }
                     }
                   } catch (err) {
+                    if (isAborted()) {
+                      return;
+                    }
                     outcome = {
                       filePath: discovered.filePath,
                       harness: discovered.harness,
@@ -2830,17 +3000,24 @@ export async function runFactoryIngest(
                 },
               );
 
-              if (parquetCandidates.length === 0) {
+              if (isAborted() || parquetCandidates.length === 0) {
                 continue;
               }
 
               const subBatches = partitionParquetCandidatesByRawBytes(parquetCandidates);
 
               for (let batchIdx = 0; batchIdx < subBatches.length; batchIdx += 1) {
+                if (isAborted()) {
+                  break;
+                }
                 const subBatch = subBatches[batchIdx];
                 if (subBatch === undefined || subBatch.length === 0) {
                   continue;
                 }
+                emitStatus(
+                  `Packing & uploading ${subBatch.length} ${subBatch.length === 1 ? 'file' : 'files'} (${completedItems}/${eligibleItems.length})`,
+                  uploadRepo === undefined ? undefined : { repo: uploadRepo },
+                );
                 try {
                   const parquetOutcome = await uploadParquetArchiveBatch({
                     mcpClient: activeMcpClient,
@@ -2931,6 +3108,9 @@ export async function runFactoryIngest(
                     'Server does not have R2/S3 archive storage configured (archive_unconfigured)',
                   );
                 } catch (err) {
+                  if (isAborted()) {
+                    break;
+                  }
                   const message = err instanceof Error ? err.message : String(err);
                   for (const candidate of subBatch) {
                     const displayRepo = entryByPath.get(candidate.filePath)?.displayRepo;
@@ -2969,8 +3149,12 @@ export async function runFactoryIngest(
               let outcome: IngestFileItemResult | undefined;
 
               try {
+                if (isAborted()) {
+                  return;
+                }
                 const staged = await stageClientRedactedTranscript(discovered.filePath, {
                   persistTempFile: true,
+                  ...(options.signal === undefined ? {} : { signal: options.signal }),
                 });
                 tempFilePath = staged.tempFilePath;
                 sha256 = staged.sha256;
@@ -3313,8 +3497,10 @@ export async function runFactoryIngest(
     }
   }
 
+  const cancelled = isAborted();
   return {
-    ok: failed === 0,
+    ok: failed === 0 && !cancelled,
+    ...(cancelled ? { cancelled: true } : {}),
     ...(serverUrl === undefined ? {} : { serverUrl }),
     dryRun,
     force,

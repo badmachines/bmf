@@ -77,6 +77,8 @@ const DEC_SYNC_BEGIN = '\x1b[?2026h';
 const DEC_SYNC_END = '\x1b[?2026l';
 const SPINNER_DELAY_MS = 140;
 const PROGRESS_BAR_SIZE = 20;
+const PROGRESS_FILLED_GLYPH = '█';
+const PROGRESS_EMPTY_GLYPH = '░';
 const PROGRESS_CHROME_COLUMNS = 40;
 const SPINNER_CHROME_COLUMNS = 20;
 
@@ -401,17 +403,28 @@ export function createBmfUi(options: CreateBmfUiOptions = {}): BmfUi {
       readonly max: number;
       readonly indicator?: 'dots' | 'timer';
     }): clack.ProgressResult => {
-      const inner = clack.progress({
+      const inner = clack.spinner({
         output,
-        max: Math.max(1, progressOptions.max),
         indicator: progressOptions.indicator ?? 'dots',
-        style: 'block',
-        size: PROGRESS_BAR_SIZE,
         delay: SPINNER_DELAY_MS,
       });
+      const max = Math.max(1, progressOptions.max);
+      let current = 0;
+      let lastMessage = '';
+      const renderBar = (msg: string | undefined): string => {
+        const clamped = Math.max(0, Math.min(max, current));
+        const filled = Math.floor((clamped / max) * PROGRESS_BAR_SIZE);
+        const empty = PROGRESS_BAR_SIZE - filled;
+        const filledStr =
+          filled > 0 ? colors.magenta(PROGRESS_FILLED_GLYPH.repeat(filled)) : '';
+        const emptyStr = colors.dim(PROGRESS_EMPTY_GLYPH.repeat(empty));
+        const label = cap(msg, PROGRESS_CHROME_COLUMNS) ?? '';
+        return `${filledStr}${emptyStr}${label.length > 0 ? ` ${label}` : ''}`;
+      };
       return {
         start: (msg?: string): void => {
-          inner.start(cap(msg, PROGRESS_CHROME_COLUMNS));
+          lastMessage = msg ?? '';
+          inner.start(renderBar(lastMessage));
           flush();
         },
         stop: (msg?: string): void => {
@@ -426,11 +439,18 @@ export function createBmfUi(options: CreateBmfUiOptions = {}): BmfUi {
           inner.error(cap(msg, PROGRESS_CHROME_COLUMNS));
           flush();
         },
-        advance: (step?: number, msg?: string): void => {
-          inner.advance(step, cap(msg, PROGRESS_CHROME_COLUMNS));
+        advance: (step = 1, msg?: string): void => {
+          current = Math.min(max, current + step);
+          if (msg !== undefined) {
+            lastMessage = msg;
+          }
+          inner.message(renderBar(lastMessage));
         },
         message: (msg?: string): void => {
-          inner.message(cap(msg, PROGRESS_CHROME_COLUMNS));
+          if (msg !== undefined) {
+            lastMessage = msg;
+          }
+          inner.message(renderBar(lastMessage));
         },
         clear: (): void => {
           inner.clear();

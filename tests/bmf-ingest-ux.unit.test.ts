@@ -24,13 +24,17 @@ import { runFactoryCli } from '../src/cli/factory-cli.js';
 import {
   formatDeferredEmbeddingsSummary,
   formatFactoryIngestReportHuman,
+  partitionIngestItemsByRawBytes,
   runFactoryIngest,
+  stageClientRedactedTranscript,
   type FactoryIngestReport,
 } from '../src/cli/factory-ingest.js';
 import {
+  buildParquetArchiveBatchForTranscripts,
   uploadParquetArchiveBatch,
   type RedactedTranscriptForParquet,
 } from '../src/cli/factory-ingest-archive.js';
+import { redactLinesStream, spliceGitleaksFindings } from '../src/adapters/redact.js';
 import { MCP_ARCHIVE_PARQUET_EXTENSION_URI } from '../src/contracts/ingest-limits.js';
 import { decodeParquetPackFromBuffer } from '../src/storage/parquet-pack.js';
 
@@ -51,6 +55,7 @@ function makeTranscriptItem(sessionId: string, repo: string): RedactedTranscript
     sizeBytes: Buffer.byteLength(redactedText, 'utf8'),
     mtimeMs: 1_700_000_000_000,
     redactedText,
+    redactedByEdge: true,
   };
 }
 
@@ -858,5 +863,185 @@ describe('bmf ingest deferred embedding UX', () => {
       });
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('skips synchronous secret re-scanning in buildParquetArchiveBatchForTranscripts when redactedByEdge is true and rejects missing marker', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bmf-ingest-edge-redact-'));
+    const rawFile = path.join(tmpDir, 'session-secret.jsonl');
+    const fakeSecret = ['ghp', '1234567890abcdef1234567890abcdef1234'].join('_');
+    const transcriptLine = JSON.stringify({
+      type: 'user',
+      uuid: 'u-secret-1',
+      timestamp: '2026-12-31T00:00:00.000Z',
+      cwd: '/home/dev/src/github.com/badmachines/bmf',
+      message: {
+        role: 'user',
+        content: `Debug token ${fakeSecret} please`,
+      },
+    });
+    await fs.writeFile(rawFile, `${transcriptLine}\n`, 'utf8');
+
+    try {
+      const staged = await stageClientRedactedTranscript(rawFile, {
+        persistTempFile: false,
+        collectText: true,
+      });
+      assert.equal(staged.redactedByEdge, true);
+      assert.equal(staged.redactedText?.includes(fakeSecret), false);
+
+      // Fail-closed runtime guard if caller omits redactedByEdge: true.
+      const unredactedPayload = Object.assign(
+        {
+          filePath: rawFile,
+          harness: 'claude-code' as const,
+          sessionId: 'claude-code:unredacted',
+          repo: 'badmachines/bmf',
+          sha256: staged.sha256,
+          sizeBytes: staged.sizeBytes,
+          mtimeMs: 1_700_000_000_000,
+          redactedText: staged.redactedText ?? '',
+        },
+        { redactedByEdge: false },
+      );
+      await assert.rejects(
+        () =>
+          buildParquetArchiveBatchForTranscripts({
+            tenantId: 'tenant_1',
+            // @ts-expect-error runtime guard verification for untyped callers
+            items: [unredactedPayload],
+          }),
+        /redactedByEdge must be true/,
+      );
+
+      // With redactedByEdge: true, packing succeeds even when gitleaks is completely absent from PATH
+      // AND a fake secret marker proves zero synchronous re-scan runs inside the packer.
+      const originalPath = process.env['PATH'];
+      process.env['PATH'] = '';
+      try {
+        const built = await buildParquetArchiveBatchForTranscripts({
+          tenantId: 'tenant_1',
+          items: [
+            {
+              filePath: rawFile,
+              harness: 'claude-code',
+              sessionId: 'claude-code:secret-test',
+              repo: 'badmachines/bmf',
+              sha256: staged.sha256,
+              sizeBytes: staged.sizeBytes,
+              mtimeMs: 1_700_000_000_000,
+              redactedText: staged.redactedText ?? '',
+              redactedByEdge: staged.redactedByEdge,
+            },
+          ],
+          nowIso: '2026-12-31T00:00:00.000Z',
+        });
+        assert.equal(built.pack.itemCount, 1);
+        const decoded = await decodeParquetPackFromBuffer(Buffer.from(built.pack.buffer));
+        assert.equal(decoded.records.length, 1);
+        assert.equal(decoded.records[0]?.content.includes(fakeSecret), false);
+      } finally {
+        process.env['PATH'] = originalPath;
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('partitions ingest items by raw byte budget before staging', () => {
+    const items = [
+      { id: 'a', rawSizeBytes: 12 * 1024 * 1024 },
+      { id: 'b', rawSizeBytes: 12 * 1024 * 1024 },
+      { id: 'c', rawSizeBytes: 12 * 1024 * 1024 },
+      { id: 'oversized', rawSizeBytes: 50 * 1024 * 1024 },
+      { id: 'd', rawSizeBytes: 4 * 1024 * 1024 },
+      { id: 'e', rawSizeBytes: 4 * 1024 * 1024 },
+    ];
+    const batches = partitionIngestItemsByRawBytes(items, 20, 32 * 1024 * 1024);
+    assert.deepEqual(
+      batches.map((b) => b.map((x) => x.id)),
+      [['a', 'b'], ['c'], ['oversized'], ['d', 'e']],
+    );
+
+    const cappedByCount = partitionIngestItemsByRawBytes(items, 2, 100 * 1024 * 1024);
+    assert.deepEqual(
+      cappedByCount.map((b) => b.map((x) => x.id)),
+      [['a', 'b'], ['c', 'oversized'], ['d', 'e']],
+    );
+  });
+
+  it('handles multi-MB lines cleanly in redactLinesStream and honors AbortSignal', async () => {
+    const payload = `${'x'.repeat(3 * 1024 * 1024)}\nsecond-line\n`;
+    const chunks: string[] = [];
+    for (let i = 0; i < payload.length; i += 64 * 1024) {
+      chunks.push(payload.slice(i, i + 64 * 1024));
+    }
+    async function* generateChunks(): AsyncGenerator<string> {
+      for (const chunk of chunks) {
+        yield chunk;
+      }
+    }
+    let totalLen = 0;
+    for await (const line of redactLinesStream(generateChunks(), { stripImages: true })) {
+      totalLen += line.length;
+    }
+    assert.equal(totalLen, payload.length);
+
+    const controller = new AbortController();
+    controller.abort(new DOMException('cancelled by test', 'AbortError'));
+    await assert.rejects(async () => {
+      for await (const _line of redactLinesStream(generateChunks(), {
+        stripImages: true,
+        signal: controller.signal,
+      })) {
+        // should abort before yielding
+      }
+    });
+  });
+
+  it('renders distinct empty progress bar glyphs at 0/N instead of solid filled blocks', async () => {
+    let out = '';
+    const ui = createBmfUi({
+      isTty: false,
+      writeStdout: (chunk) => {
+        out += chunk;
+      },
+    });
+    const bar = ui.progress({ max: 100, indicator: 'timer' });
+    bar.start('Scanning 0/100');
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 220);
+    });
+    bar.stop('Done');
+    assert.ok(out.includes('░░░░░░░░░░░░░░░░░░░░'), out);
+    assert.equal(out.includes('████████████████████'), false, out);
+  });
+
+  it('splices gitleaks findings with EndColumn=0 fail-closed instead of dropping them', () => {
+    const marker = ['-----BEGIN', 'PRIVATE', 'KEY-----'].join(' ');
+    const sample = `prefix ${marker} truncated tail\nnext line\n`;
+    const redacted = spliceGitleaksFindings(sample, [
+      {
+        RuleID: 'pem-private-key-truncated',
+        StartLine: 1,
+        EndLine: 1,
+        StartColumn: 8,
+        EndColumn: 0,
+        Secret: marker,
+      },
+    ]);
+    assert.equal(redacted.includes(marker), false, redacted);
+    assert.equal(redacted, 'prefix [REDACTED] truncated tail\nnext line\n');
+
+    // Without a narrow Secret/Match, EndColumn=0 redacts through the end of the line (fail-closed).
+    const redactedWholeTail = spliceGitleaksFindings(sample, [
+      {
+        RuleID: 'pem-private-key-truncated',
+        StartLine: 1,
+        EndLine: 1,
+        StartColumn: 8,
+        EndColumn: 0,
+      },
+    ]);
+    assert.equal(redactedWholeTail, 'prefix [REDACTED]\nnext line\n');
   });
 });

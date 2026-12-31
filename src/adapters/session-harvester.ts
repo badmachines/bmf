@@ -180,6 +180,12 @@ export interface ParseCoordinatorTranscriptOptions {
    * prompt preambles) before STS emission.
    */
   readonly blankSystemPrompts?: boolean;
+  /**
+   * When `true`, caller asserts the transcript was already redacted at the client edge
+   * (skipping redundant per-field secret scans while preserving parsing, trimming, and validation).
+   * Defaults to `false` so direct callers stay fail-closed.
+   */
+  readonly alreadyRedacted?: boolean;
 }
 
 /** Options accepted by `harvestSessionDirectory`. */
@@ -1596,7 +1602,13 @@ export function detectTranscriptFormat(rawText: string, filePath?: string): Tran
 // Factory STS sanitization, trimming, path/SHA extraction, and finalization
 // ---------------------------------------------------------------------------
 
-function sanitizeCorrelationCallId(rawId: string): { readonly value: string; readonly detected: boolean } {
+function sanitizeCorrelationCallId(
+  rawId: string,
+  alreadyRedacted = false,
+): { readonly value: string; readonly detected: boolean } {
+  if (alreadyRedacted) {
+    return { value: rawId, detected: false };
+  }
   const scan = scanSecretPatterns(rawId, { mode: 'redact', style: 'upper', includeKeyValueSecrets: true });
   return scan.redactedCount === 0
     ? { value: rawId, detected: false }
@@ -1613,23 +1625,29 @@ function sanitizeAndTrimTurn(
   turn: StsTurn,
   onSecret: SecretHandlingMode,
   toolOutputHeadChars: number,
+  alreadyRedacted = false,
 ): { readonly kept: StsTurn | null; readonly secretsDetected: number; readonly dropped: boolean } {
   let secretsDetected = 0;
 
   const strippedContent = stripBase64Images(turn.content).text;
-  const scannedContent = redactCheckpointSecrets(strippedContent);
+  const scannedContent = alreadyRedacted ? strippedContent : redactCheckpointSecrets(strippedContent);
   if (scannedContent !== strippedContent) {
     secretsDetected += 1;
   }
 
-  const scannedModel = turn.model === undefined ? undefined : redactCheckpointSecrets(turn.model);
+  const scannedModel =
+    turn.model === undefined
+      ? undefined
+      : alreadyRedacted
+        ? turn.model
+        : redactCheckpointSecrets(turn.model);
   if (turn.model !== undefined && scannedModel !== turn.model) {
     secretsDetected += 1;
   }
 
   let safeToolCallId = turn.toolCallId;
   if (turn.toolCallId !== undefined && turn.toolCallId.trim().length > 0) {
-    const callIdRes = sanitizeCorrelationCallId(turn.toolCallId.trim());
+    const callIdRes = sanitizeCorrelationCallId(turn.toolCallId.trim(), alreadyRedacted);
     if (callIdRes.detected) {
       secretsDetected += 1;
     }
@@ -1644,18 +1662,18 @@ function sanitizeAndTrimTurn(
         continue;
       }
       const rawArgs = call.arguments ?? '';
-      const scannedArgs = redactCheckpointSecrets(rawArgs);
+      const scannedArgs = alreadyRedacted ? rawArgs : redactCheckpointSecrets(rawArgs);
       if (scannedArgs !== rawArgs) {
         secretsDetected += 1;
       }
-      const scannedNameRaw = redactCheckpointSecrets(call.name).trim();
+      const scannedNameRaw = (alreadyRedacted ? call.name : redactCheckpointSecrets(call.name)).trim();
       if (scannedNameRaw !== call.name.trim()) {
         secretsDetected += 1;
       }
       const rawId = call.id?.trim() ?? '';
       let safeId = `tool-${idx + 1}`;
       if (rawId.length > 0) {
-        const idRes = sanitizeCorrelationCallId(rawId);
+        const idRes = sanitizeCorrelationCallId(rawId, alreadyRedacted);
         if (idRes.detected) {
           secretsDetected += 1;
         }
@@ -1663,7 +1681,9 @@ function sanitizeAndTrimTurn(
       }
       let safeOutputSummary: string | undefined;
       if (call.outputSummary !== undefined) {
-        const scannedSummary = redactCheckpointSecrets(call.outputSummary);
+        const scannedSummary = alreadyRedacted
+          ? call.outputSummary
+          : redactCheckpointSecrets(call.outputSummary);
         if (scannedSummary !== call.outputSummary) {
           secretsDetected += 1;
         }
@@ -1898,13 +1918,16 @@ function finalizeHarvestedSession(
     }
   }
 
+  const alreadyRedacted = options.alreadyRedacted === true;
   const rawSessionId =
     options.sessionId ??
     subagentPathDerivedId ??
     state.sessionId ??
     options.fallbackSessionId ??
     `sess-${sha256Hex16(fallbackHashInput)}`;
-  const idScan = scanSecretPatterns(rawSessionId, { mode: 'redact', style: 'upper', includeKeyValueSecrets: false });
+  const idScan = alreadyRedacted
+    ? { redactedCount: 0 }
+    : scanSecretPatterns(rawSessionId, { mode: 'redact', style: 'upper', includeKeyValueSecrets: false });
   const sessionId = sanitizeSessionId(
     idScan.redactedCount > 0 ? `redacted-id-${sha256Hex16(rawSessionId)}` : rawSessionId,
   );
@@ -1912,11 +1935,13 @@ function finalizeHarvestedSession(
   let parentSessionId: string | undefined;
   let parentIdRedactions = 0;
   if (state.parentSessionId !== undefined && state.parentSessionId.trim().length > 0) {
-    const parentScan = scanSecretPatterns(state.parentSessionId, {
-      mode: 'redact',
-      style: 'upper',
-      includeKeyValueSecrets: false,
-    });
+    const parentScan = alreadyRedacted
+      ? { redactedCount: 0 }
+      : scanSecretPatterns(state.parentSessionId, {
+          mode: 'redact',
+          style: 'upper',
+          includeKeyValueSecrets: false,
+        });
     parentIdRedactions = parentScan.redactedCount;
     const sanitizedParent = sanitizeSessionId(
       parentScan.redactedCount > 0 ? `redacted-id-${sha256Hex16(state.parentSessionId)}` : state.parentSessionId,
@@ -1940,7 +1965,12 @@ function finalizeHarvestedSession(
     if (options.blankSystemPrompts === true && entry.turn.role === 'system') {
       continue;
     }
-    const res = sanitizeAndTrimTurn(entry.turn, validated.onSecret, validated.toolOutputHeadChars);
+    const res = sanitizeAndTrimTurn(
+      entry.turn,
+      validated.onSecret,
+      validated.toolOutputHeadChars,
+      alreadyRedacted,
+    );
     secretsRedacted += res.secretsDetected;
     if (res.dropped || res.kept === null) {
       turnsDropped += 1;
@@ -1952,6 +1982,9 @@ function finalizeHarvestedSession(
   const scrubHeaderField = (raw: string | undefined): string | undefined => {
     if (raw === undefined) {
       return undefined;
+    }
+    if (alreadyRedacted) {
+      return raw;
     }
     const safe = redactCheckpointSecrets(raw);
     if (safe !== raw) {

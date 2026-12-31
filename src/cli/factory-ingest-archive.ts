@@ -266,6 +266,8 @@ export interface RedactedTranscriptForParquet {
   readonly mtimeMs: number;
   readonly commitSha?: string;
   readonly redactedText: string;
+  /** Runtime-checked marker stamped only after `redactLinesStream()` succeeds on the client edge. */
+  readonly redactedByEdge: true;
 }
 
 /** Encoded Parquet pack + deduplicated CAS blobs ready for direct R2 `PUT`. */
@@ -342,6 +344,11 @@ export async function buildParquetArchiveBatchForTranscripts(params: {
   const itemTurnCountBySessionId = new Map<string, number>();
 
   for (const item of params.items) {
+    if (item.redactedByEdge !== true) {
+      throw new PermanentFactoryError(
+        `Refusing to pack unredacted transcript '${item.sessionId}': redactedByEdge must be true`,
+      );
+    }
     const normalizedRepo = item.repo?.trim().toLowerCase();
     const parseRepo =
       normalizedRepo ?? item.attributedRepo?.trim().toLowerCase() ?? '_tenant/_home';
@@ -356,6 +363,7 @@ export async function buildParquetArchiveBatchForTranscripts(params: {
         conversationId,
         sourceUrl,
         onSecret: 'redact',
+        alreadyRedacted: true,
         toolOutputHeadChars: 16 * 1024 * 1024,
       });
       rawTurns = sts.turns;
@@ -366,6 +374,7 @@ export async function buildParquetArchiveBatchForTranscripts(params: {
         tenantId: params.tenantId,
         sessionId: item.sessionId,
         onSecret: 'redact',
+        alreadyRedacted: true,
         toolOutputHeadChars: 16 * 1024 * 1024,
       });
       const sts = ingestStsJsonl(harvested.stsJsonl, {
@@ -374,6 +383,7 @@ export async function buildParquetArchiveBatchForTranscripts(params: {
         conversationId,
         sourceUrl,
         onSecret: 'redact',
+        alreadyRedacted: true,
         toolOutputHeadChars: 16 * 1024 * 1024,
       });
       rawTurns = sts.turns;

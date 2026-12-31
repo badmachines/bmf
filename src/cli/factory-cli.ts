@@ -1999,6 +1999,30 @@ export function createFactoryCliCommand(deps: FactoryCliDeps = {}): CliCommand<'
         const archiveMode = optionToUndefined(config.archiveMode);
         const url = optionToUndefined(config.url);
 
+        const abortController = new AbortController();
+        let interruptedSignal: 'SIGINT' | 'SIGTERM' | undefined;
+        let activeSpinner: clack.SpinnerResult | undefined;
+        let activeProgress: clack.ProgressResult | undefined;
+        const handleInterrupt = (sig: 'SIGINT' | 'SIGTERM'): void => {
+          if (interruptedSignal !== undefined) {
+            return;
+          }
+          interruptedSignal = sig;
+          abortController.abort();
+          activeSpinner?.cancel(`Interrupted (${sig})`);
+          activeSpinner = undefined;
+          activeProgress?.cancel(`Interrupted (${sig})`);
+          activeProgress = undefined;
+        };
+        const onSigint = (): void => {
+          handleInterrupt('SIGINT');
+        };
+        const onSigterm = (): void => {
+          handleInterrupt('SIGTERM');
+        };
+        process.on('SIGINT', onSigint);
+        process.on('SIGTERM', onSigterm);
+
         const baseIngestOpts: FactoryIngestOptions = {
           ...buildBaseAuthOptions(deps, url, writeStdout, writeStderr),
           ...(tenant === undefined ? {} : { tenant }),
@@ -2013,6 +2037,7 @@ export function createFactoryCliCommand(deps: FactoryCliDeps = {}): CliCommand<'
           force: config.force,
           concurrency: config.concurrency,
           noWait: config.noWait,
+          signal: abortController.signal,
           ...(archiveMode === undefined ? {} : { archiveMode }),
           ...(deps.cwd === undefined ? {} : { cwd: deps.cwd }),
           ...(deps.execGit === undefined ? {} : { execGit: deps.execGit }),
@@ -2020,120 +2045,151 @@ export function createFactoryCliCommand(deps: FactoryCliDeps = {}): CliCommand<'
           ...(deps.pollIntervalMs === undefined ? {} : { pollIntervalMs: deps.pollIntervalMs }),
         };
 
-        if (config.json) {
-          const report = await runFactoryIngest(baseIngestOpts);
-          writeStdout(`${JSON.stringify(report, null, 2)}\n`);
-          return report.ok ? 0 : 1;
-        }
-
-        const ui = createCommandUi(deps);
-        ui.intro(config.dryRun ? 'bmf memory ingest · dry run' : 'bmf memory ingest');
-        let activeSpinner: clack.SpinnerResult | undefined;
-        let activeProgress: clack.ProgressResult | undefined;
-
-        const isInteractive =
-          deps.isTty ??
-          (deps.writeStdout === undefined &&
-            process.stdout.isTTY === true &&
-            process.stdin.isTTY === true);
-        const shouldConfirm =
-          !config.json &&
-          !config.dryRun &&
-          !config.yes &&
-          (deps.confirmPrompt !== undefined || isInteractive);
-
-        const confirmUpload = shouldConfirm
-          ? async (preview: FactoryIngestPreview): Promise<boolean> => {
-              activeSpinner?.stop('Preview ready');
-              activeSpinner = undefined;
-              renderIngestPreview(ui, preview);
-              const host =
-                preview.serverUrl === undefined ? undefined : formatDisplayHost(preview.serverUrl);
-              const promptMsg = `Redact, encrypt, and upload ${preview.eligibleCount} ${preview.eligibleCount === 1 ? 'transcript' : 'transcripts'}${host === undefined ? '' : ` to ${host}`}?`;
-              return (
-                deps.confirmPrompt ?? ((msg: string): Promise<boolean> => ui.confirm(msg, true))
-              )(promptMsg);
-            }
-          : undefined;
-
-        const onProgress = (event: FactoryIngestProgressEvent): void => {
-          switch (event.stage) {
-            case 'filtering_repos': {
-              activeSpinner = ui.spinner('dots');
-              activeSpinner.start(
-                `Loading registered repos from ${formatDisplayHost(event.serverUrl)}`,
-              );
-              return;
-            }
-            case 'repos_resolved': {
-              activeSpinner?.stop(
-                `Scoped to ${event.registeredCount} registered ${event.registeredCount === 1 ? 'repo' : 'repos'}`,
-              );
-              activeSpinner = undefined;
-              return;
-            }
-            case 'discovering': {
-              activeSpinner = ui.spinner('dots');
-              activeSpinner.start('Discovering local transcripts');
-              return;
-            }
-            case 'discovered': {
-              activeSpinner?.stop(
-                `Found ${event.total} local ${event.total === 1 ? 'transcript' : 'transcripts'}`,
-              );
-              activeSpinner = undefined;
-              return;
-            }
-            case 'processing_start': {
-              activeProgress = ui.progress({ max: event.total, indicator: 'timer' });
-              activeProgress.start(
-                event.dryRun
-                  ? `Scanning & redacting 0/${event.total}`
-                  : `Redacting & uploading 0/${event.total}`,
-              );
-              return;
-            }
-            case 'file_done': {
-              const label = formatProgressFileLabel(event.filePath, event.repo);
-              activeProgress?.advance(1, `${event.completed}/${event.total} · ${label}`);
-              if (event.completed >= event.total) {
-                activeProgress?.stop(
-                  `Processed ${event.total} ${event.total === 1 ? 'transcript' : 'transcripts'}`,
-                );
-                activeProgress = undefined;
-              }
-              return;
-            }
-            default: {
-              const unreachable: never = event;
-              throw new Error(`Unexpected ingest progress event: ${String(unreachable)}`);
-            }
-          }
-        };
-
         try {
-          const report = await runFactoryIngest({
-            ...baseIngestOpts,
-            onProgress,
-            ...(confirmUpload === undefined ? {} : { confirmUpload }),
-          });
-          activeSpinner?.stop('Done');
-          activeSpinner = undefined;
-          activeProgress?.stop('Done');
-          activeProgress = undefined;
-          if (report.cancelled === true) {
-            ui.cancel('Ingest cancelled — no files uploaded');
-            return 0;
+          if (config.json) {
+            const report = await runFactoryIngest(baseIngestOpts);
+            writeStdout(`${JSON.stringify(report, null, 2)}\n`);
+            if (interruptedSignal !== undefined) {
+              return interruptedSignal === 'SIGINT' ? 130 : 143;
+            }
+            return report.ok ? 0 : 1;
           }
-          renderIngestSummary(ui, report);
-          return report.ok ? 0 : 1;
-        } catch (err: unknown) {
-          activeSpinner?.error('Ingest failed');
-          activeSpinner = undefined;
-          activeProgress?.error('Ingest failed');
-          activeProgress = undefined;
-          renderBmfError(ui, errorMessage(err), 'Ingest failed', { next: 'bmf doctor' });
-          return 1;
+
+          const ui = createCommandUi(deps);
+          ui.intro(config.dryRun ? 'bmf memory ingest · dry run' : 'bmf memory ingest');
+
+          const isInteractive =
+            deps.isTty ??
+            (deps.writeStdout === undefined &&
+              process.stdout.isTTY === true &&
+              process.stdin.isTTY === true);
+          const shouldConfirm =
+            !config.json &&
+            !config.dryRun &&
+            !config.yes &&
+            (deps.confirmPrompt !== undefined || isInteractive);
+
+          const confirmUpload = shouldConfirm
+            ? async (preview: FactoryIngestPreview): Promise<boolean> => {
+                activeSpinner?.stop('Preview ready');
+                activeSpinner = undefined;
+                renderIngestPreview(ui, preview);
+                const host =
+                  preview.serverUrl === undefined ? undefined : formatDisplayHost(preview.serverUrl);
+                const promptMsg = `Redact, encrypt, and upload ${preview.eligibleCount} ${preview.eligibleCount === 1 ? 'transcript' : 'transcripts'}${host === undefined ? '' : ` to ${host}`}?`;
+                return (
+                  deps.confirmPrompt ?? ((msg: string): Promise<boolean> => ui.confirm(msg, true))
+                )(promptMsg);
+              }
+            : undefined;
+
+          const onProgress = (event: FactoryIngestProgressEvent): void => {
+            if (interruptedSignal !== undefined) {
+              return;
+            }
+            switch (event.stage) {
+              case 'filtering_repos': {
+                activeSpinner = ui.spinner('dots');
+                activeSpinner.start(
+                  `Loading registered repos from ${formatDisplayHost(event.serverUrl)}`,
+                );
+                return;
+              }
+              case 'repos_resolved': {
+                activeSpinner?.stop(
+                  `Scoped to ${event.registeredCount} registered ${event.registeredCount === 1 ? 'repo' : 'repos'}`,
+                );
+                activeSpinner = undefined;
+                return;
+              }
+              case 'discovering': {
+                activeSpinner = ui.spinner('dots');
+                activeSpinner.start('Discovering local transcripts');
+                return;
+              }
+              case 'discovered': {
+                activeSpinner?.stop(
+                  `Found ${event.total} local ${event.total === 1 ? 'transcript' : 'transcripts'}`,
+                );
+                activeSpinner = undefined;
+                return;
+              }
+              case 'processing_start': {
+                activeProgress = ui.progress({ max: event.total, indicator: 'timer' });
+                activeProgress.start(
+                  event.dryRun
+                    ? `Scanning & redacting 0/${event.total}`
+                    : `Redacting & uploading 0/${event.total}`,
+                );
+                return;
+              }
+              case 'status': {
+                const suffix =
+                  event.filePath === undefined
+                    ? event.repo === undefined
+                      ? ''
+                      : ` · ${event.repo}`
+                    : ` · ${formatProgressFileLabel(event.filePath, event.repo)}`;
+                activeProgress?.message(`${event.message}${suffix}`);
+                return;
+              }
+              case 'file_done': {
+                const label = formatProgressFileLabel(event.filePath, event.repo);
+                activeProgress?.advance(1, `${event.completed}/${event.total} · ${label}`);
+                if (event.completed >= event.total) {
+                  activeProgress?.stop(
+                    `Processed ${event.total} ${event.total === 1 ? 'transcript' : 'transcripts'}`,
+                  );
+                  activeProgress = undefined;
+                }
+                return;
+              }
+              default: {
+                const unreachable: never = event;
+                throw new Error(`Unexpected ingest progress event: ${String(unreachable)}`);
+              }
+            }
+          };
+
+          try {
+            const report = await runFactoryIngest({
+              ...baseIngestOpts,
+              onProgress,
+              ...(confirmUpload === undefined ? {} : { confirmUpload }),
+            });
+            if (interruptedSignal !== undefined) {
+              ui.cancel(`Ingest interrupted (${interruptedSignal})`);
+              return interruptedSignal === 'SIGINT' ? 130 : 143;
+            }
+            activeSpinner?.stop('Done');
+            activeSpinner = undefined;
+            activeProgress?.stop('Done');
+            activeProgress = undefined;
+            if (report.cancelled === true) {
+              ui.cancel('Ingest cancelled — no files uploaded');
+              return 0;
+            }
+            renderIngestSummary(ui, report);
+            return report.ok ? 0 : 1;
+          } catch (err: unknown) {
+            if (interruptedSignal !== undefined) {
+              activeSpinner?.cancel(`Interrupted (${interruptedSignal})`);
+              activeSpinner = undefined;
+              activeProgress?.cancel(`Interrupted (${interruptedSignal})`);
+              activeProgress = undefined;
+              ui.cancel(`Ingest interrupted (${interruptedSignal})`);
+              return interruptedSignal === 'SIGINT' ? 130 : 143;
+            }
+            activeSpinner?.error('Ingest failed');
+            activeSpinner = undefined;
+            activeProgress?.error('Ingest failed');
+            activeProgress = undefined;
+            renderBmfError(ui, errorMessage(err), 'Ingest failed', { next: 'bmf doctor' });
+            return 1;
+          }
+        } finally {
+          process.off('SIGINT', onSigint);
+          process.off('SIGTERM', onSigterm);
         }
       }),
   ).pipe(Command.withDescription('Ingest local coding-agent sessions into Factory memory'));

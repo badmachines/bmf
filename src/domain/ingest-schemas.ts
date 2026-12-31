@@ -279,6 +279,12 @@ export interface StsIngestOptions {
   readonly onSecret?: OnSecretMode;
   readonly toolOutputHeadChars?: number;
   readonly dropReasoning?: boolean;
+  /**
+   * When `true`, caller asserts the input JSONL was already redacted at the client edge
+   * (skipping redundant per-field secret scans while preserving parsing, trimming, and validation).
+   * Defaults to `false` so direct callers stay fail-closed.
+   */
+  readonly alreadyRedacted?: boolean;
 }
 
 export const stsIngestOptionsSchema: z.ZodType<StsIngestOptions> = z
@@ -292,6 +298,7 @@ export const stsIngestOptionsSchema: z.ZodType<StsIngestOptions> = z
     onSecret: z.enum(ON_SECRET_MODES).optional(),
     toolOutputHeadChars: z.number().int().min(0).max(32 * 1024 * 1024).optional(),
     dropReasoning: z.boolean().optional(),
+    alreadyRedacted: z.boolean().optional(),
   })
   .transform((parsed): StsIngestOptions => ({
     ...(parsed.repo === undefined ? {} : { repo: parsed.repo }),
@@ -305,6 +312,7 @@ export const stsIngestOptionsSchema: z.ZodType<StsIngestOptions> = z
       ? {}
       : { toolOutputHeadChars: parsed.toolOutputHeadChars }),
     ...(parsed.dropReasoning === undefined ? {} : { dropReasoning: parsed.dropReasoning }),
+    ...(parsed.alreadyRedacted === undefined ? {} : { alreadyRedacted: parsed.alreadyRedacted }),
   }));
 
 /** Slack thread message entry. */

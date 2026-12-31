@@ -71,8 +71,8 @@ const gitleaksFindingSchema = z.object({
   RuleID: z.string().min(1),
   StartLine: z.number().int().positive(),
   EndLine: z.number().int().positive(),
-  StartColumn: z.number().int().positive(),
-  EndColumn: z.number().int().positive(),
+  StartColumn: z.number().int().nonnegative(),
+  EndColumn: z.number().int().nonnegative(),
   Secret: z.string().optional(),
   Match: z.string().optional(),
 });
@@ -197,16 +197,31 @@ export function spliceGitleaksFindings(
     if (startLineOffset === undefined || endLineOffset === undefined) {
       continue;
     }
-    const rawStart = Math.max(0, startLineOffset + finding.StartColumn - 1);
-    const rawEnd = Math.min(buf.length, endLineOffset + finding.EndColumn);
+    const nextLineStart = lineStarts[finding.EndLine];
+    const endLineEndOffset = nextLineStart === undefined ? buf.length : Math.max(endLineOffset, nextLineStart - 1);
+    const startColOffset = Math.max(0, finding.StartColumn - 1);
+    const rawStart = Math.max(0, Math.min(buf.length, startLineOffset + startColOffset));
+    // gitleaks 8.x can emit `EndColumn: 0` on certain rules (e.g. `pem-private-key-truncated`
+    // at line boundaries). Fail closed by spanning through the end of `EndLine` instead of
+    // dropping the finding.
+    const rawEnd =
+      finding.EndColumn === 0
+        ? Math.max(rawStart, endLineEndOffset)
+        : Math.min(buf.length, endLineOffset + finding.EndColumn);
     if (rawStart >= rawEnd) {
       continue;
     }
 
-    // If gitleaks reported a narrower `Secret` inside the matched span, splice just the secret
-    // so surrounding key names or URL prefixes stay intact.
-    if (finding.Secret !== undefined && finding.Secret.length > 0) {
-      const secretBuf = Buffer.from(finding.Secret, 'utf8');
+    // If gitleaks reported a narrower `Secret` (or `Match`) inside the matched span, splice just
+    // that substring so surrounding key names or JSON delimiters stay intact.
+    const narrowCandidate =
+      finding.Secret !== undefined && finding.Secret.length > 0
+        ? finding.Secret
+        : finding.Match !== undefined && finding.Match.length > 0
+          ? finding.Match
+          : undefined;
+    if (narrowCandidate !== undefined) {
+      const secretBuf = Buffer.from(narrowCandidate, 'utf8');
       const slice = buf.subarray(rawStart, rawEnd);
       const innerIdx = slice.indexOf(secretBuf);
       if (innerIdx >= 0) {
@@ -295,31 +310,62 @@ function buildGitleaksArgs(configPath: string): readonly string[] {
 
 const EMBEDDED_SECRET_RULES_PATH = 'embedded:secret-rules.toml';
 
-function materializeRulesConfigPath(configPath: string): {
+interface CachedMaterializedRules {
+  readonly configToml: string;
+  readonly tempDir: string;
   readonly filePath: string;
-  readonly cleanup: () => void;
-} {
+}
+
+let cachedMaterializedRules: CachedMaterializedRules | undefined;
+let rulesExitHookRegistered = false;
+
+function cleanupCachedMaterializedRules(): void {
+  const cached = cachedMaterializedRules;
+  cachedMaterializedRules = undefined;
+  if (cached === undefined) {
+    return;
+  }
+  try {
+    fsSync.rmSync(cached.tempDir, { recursive: true, force: true });
+  } catch {
+    // Best-effort cleanup of non-secret rules temp dir on process exit.
+  }
+}
+
+function resolveMaterializedRulesConfigPath(configPath: string): string {
   if (configPath !== EMBEDDED_SECRET_RULES_PATH) {
-    return {
-      filePath: configPath,
-      cleanup: (): undefined => undefined,
-    };
+    return configPath;
   }
   const { configToml } = loadSecretRulesConfig();
+  if (
+    cachedMaterializedRules !== undefined &&
+    cachedMaterializedRules.configToml === configToml &&
+    fsSync.existsSync(cachedMaterializedRules.filePath)
+  ) {
+    return cachedMaterializedRules.filePath;
+  }
+  cleanupCachedMaterializedRules();
   const tempDir = fsSync.mkdtempSync(path.join(os.tmpdir(), 'bmf-rules-'));
+  fsSync.chmodSync(tempDir, 0o700);
   const tempFile = path.join(tempDir, 'secret-rules.toml');
   fsSync.writeFileSync(tempFile, configToml, { encoding: 'utf8', mode: 0o600 });
-  return {
+  cachedMaterializedRules = {
+    configToml,
+    tempDir,
     filePath: tempFile,
-    cleanup: (): undefined => {
-      try {
-        fsSync.rmSync(tempDir, { recursive: true, force: true });
-      } catch {
-        // Best-effort cleanup of non-secret rules temp dir.
-      }
-      return undefined;
-    },
   };
+  if (!rulesExitHookRegistered) {
+    rulesExitHookRegistered = true;
+    process.once('exit', cleanupCachedMaterializedRules);
+  }
+  return tempFile;
+}
+
+function isAbortSignalError(err: unknown, signal: AbortSignal | undefined): boolean {
+  if (signal?.aborted === true) {
+    return true;
+  }
+  return err instanceof Error && (err.name === 'AbortError' || ('code' in err && err.code === 'ABORT_ERR'));
 }
 
 function runGitleaksScanSync(
@@ -327,10 +373,10 @@ function runGitleaksScanSync(
   includeKeyValueSecrets: boolean,
   configPath: string,
 ): { readonly text: string; readonly redactedCount: number; readonly matchedRules: readonly string[] } {
-  const materialized = materializeRulesConfigPath(configPath);
+  const rulesPath = resolveMaterializedRulesConfigPath(configPath);
   let stdout: string;
   try {
-    stdout = execFileSync('gitleaks', buildGitleaksArgs(materialized.filePath), {
+    stdout = execFileSync('gitleaks', buildGitleaksArgs(rulesPath), {
       input: text,
       encoding: 'utf8',
       env: buildMinimalGitleaksEnv(),
@@ -343,8 +389,6 @@ function runGitleaksScanSync(
       'Secret redaction failed closed: neither @betterleaks/sdk native addon nor gitleaks CLI is available',
       { cause: err },
     );
-  } finally {
-    materialized.cleanup();
   }
   const findings = parseGitleaksStdout(stdout);
   const filtered = includeKeyValueSecrets
@@ -366,31 +410,43 @@ async function runGitleaksScanAsync(
   text: string,
   includeKeyValueSecrets: boolean,
   configPath: string,
+  signal?: AbortSignal,
 ): Promise<{
   readonly text: string;
   readonly redactedCount: number;
   readonly matchedRules: readonly string[];
 }> {
-  const materialized = materializeRulesConfigPath(configPath);
+  signal?.throwIfAborted();
+  const rulesPath = resolveMaterializedRulesConfigPath(configPath);
   let stdout: string;
   try {
-    const childPromise = execFileAsync('gitleaks', [...buildGitleaksArgs(materialized.filePath)], {
+    const childPromise = execFileAsync('gitleaks', [...buildGitleaksArgs(rulesPath)], {
       encoding: 'utf8',
       env: buildMinimalGitleaksEnv(),
       timeout: GITLEAKS_TIMEOUT_MS,
       maxBuffer: GITLEAKS_MAX_BUFFER_BYTES,
+      ...(signal === undefined ? {} : { signal }),
     });
     const child = childPromise.child;
+    child.stdin?.on('error', (err: NodeJS.ErrnoException): void => {
+      if (err.code !== 'EPIPE') {
+        child.kill();
+      }
+    });
     child.stdin?.end(text, 'utf8');
     const res = await childPromise;
     stdout = res.stdout;
   } catch (err) {
+    if (isAbortSignalError(err, signal)) {
+      if (signal?.aborted === true) {
+        signal.throwIfAborted();
+      }
+      throw err;
+    }
     throw new PermanentFactoryError(
       'Secret redaction failed closed: neither @betterleaks/sdk native addon nor gitleaks CLI is available',
       { cause: err },
     );
-  } finally {
-    materialized.cleanup();
   }
   const findings = parseGitleaksStdout(stdout);
   const filtered = includeKeyValueSecrets
@@ -418,7 +474,8 @@ async function getAsyncBetterleaksEngines(): Promise<{
   readonly scanner: Scanner;
   readonly redactor: Redactor;
 }> {
-  if (nativeAddonUnavailable) {
+  if (nativeAddonUnavailable || import.meta.url.startsWith('file:///$bunfs/')) {
+    nativeAddonUnavailable = true;
     throw new Error('Betterleaks native addon unavailable on this platform');
   }
   const { configToml } = loadSecretRulesConfig();
@@ -694,25 +751,32 @@ export async function redactTextAsync(text: string): Promise<string> {
  */
 export async function* redactLinesStream(
   input: TextChunks,
-  options: { readonly stripImages?: boolean } = {},
+  options: { readonly stripImages?: boolean; readonly signal?: AbortSignal } = {},
 ): AsyncGenerator<string> {
   const shouldStripImages = options.stripImages ?? false;
+  const signal = options.signal;
+  signal?.throwIfAborted();
 
   const maybeStripInput = async function* (source: TextChunks): AsyncGenerator<string> {
     const decoder = new TextDecoder('utf-8');
     let carry = '';
     for await (const chunk of source) {
+      signal?.throwIfAborted();
       const piece =
         typeof chunk === 'string'
           ? chunk
           : decoder.decode(chunk, { stream: true });
       carry += piece;
-      let newlineIdx = carry.indexOf('\n');
+      let start = 0;
+      let newlineIdx = carry.indexOf('\n', start);
       while (newlineIdx >= 0) {
-        const line = carry.slice(0, newlineIdx + 1);
-        carry = carry.slice(newlineIdx + 1);
+        const line = carry.slice(start, newlineIdx + 1);
+        start = newlineIdx + 1;
         yield shouldStripImages ? stripBase64Images(line).text : line;
-        newlineIdx = carry.indexOf('\n');
+        newlineIdx = carry.indexOf('\n', start);
+      }
+      if (start > 0) {
+        carry = start >= carry.length ? '' : carry.slice(start);
       }
     }
     const flushed = decoder.decode();
@@ -728,10 +792,17 @@ export async function* redactLinesStream(
     const { redactor } = await getAsyncBetterleaksEngines();
     const prepared = shouldStripImages ? maybeStripInput(input) : input;
     for await (const line of redactor.redactLines(prepared)) {
+      signal?.throwIfAborted();
       yield line;
     }
     return;
   } catch (err) {
+    if (isAbortSignalError(err, signal)) {
+      if (signal?.aborted === true) {
+        signal.throwIfAborted();
+      }
+      throw err;
+    }
     if (!nativeAddonUnavailable && !isNativeAddonUnavailableError(err)) {
       throw new PermanentFactoryError(
         `Streaming secret redaction failed closed: ${err instanceof Error ? err.message : String(err)}`,
@@ -749,9 +820,10 @@ export async function* redactLinesStream(
   let batchBytes = 0;
 
   for await (const line of maybeStripInput(input)) {
+    signal?.throwIfAborted();
     const lineBytes = Buffer.byteLength(line, 'utf8');
     if (batchBytes > 0 && batchBytes + lineBytes > MAX_FALLBACK_BATCH_BYTES) {
-      const res = await runGitleaksScanAsync(batch, true, configPath);
+      const res = await runGitleaksScanAsync(batch, true, configPath, signal);
       yield res.text;
       batch = '';
       batchBytes = 0;
@@ -760,7 +832,8 @@ export async function* redactLinesStream(
     batchBytes += lineBytes;
   }
   if (batch.length > 0) {
-    const res = await runGitleaksScanAsync(batch, true, configPath);
+    signal?.throwIfAborted();
+    const res = await runGitleaksScanAsync(batch, true, configPath, signal);
     yield res.text;
   }
 }
