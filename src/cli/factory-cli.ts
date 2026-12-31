@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import type * as clack from '@clack/prompts';
 import { Argument, Command, Flag } from 'effect/cli';
 
+import { isEmbeddedBetterleaksAddonRegistered } from '../adapters/betterleaks-native.js';
 import { GithubChangeOpsAdapter } from '../adapters/github-change-ops.js';
 import { createGhGraphqlTransport, GithubWorkGraphAdapter } from '../adapters/github-work-graph.js';
 import { TRANSCRIPT_FORMATS, type TranscriptFormat } from '../adapters/session-harvester.js';
@@ -1973,7 +1974,9 @@ export function createFactoryCliCommand(deps: FactoryCliDeps = {}): CliCommand<'
       json: jsonFlag(),
       concurrency: boundedIntFlag('concurrency', 1, 16).pipe(
         Flag.withDefault(DEFAULT_INGEST_CONCURRENCY),
-        Flag.withDescription('Maximum concurrent uploads (1-16, default: 4)'),
+        Flag.withDescription(
+          `Maximum concurrent uploads (1-16, default: ${DEFAULT_INGEST_CONCURRENCY})`,
+        ),
       ),
       noWait: strictBoolFlag('no-wait').pipe(
         Flag.withDescription('Return immediately once server ingestion starts'),
@@ -2946,6 +2949,9 @@ export async function runFactoryCli(
 }
 
 function isDirectEntrypoint(): boolean {
+  if (isEmbeddedBetterleaksAddonRegistered()) {
+    return false;
+  }
   const entry = process.argv[1];
   if (entry === undefined || entry.length === 0) {
     return false;

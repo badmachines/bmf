@@ -12,13 +12,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { MessageChannel, receiveMessageOnPort, Worker, type MessagePort } from 'node:worker_threads';
 
-import {
-  createRedactor,
-  createScanner,
-  type Redactor,
-  type Scanner,
-  type TextChunks,
-} from '@betterleaks/sdk';
+import type { Redactor, Scanner, TextChunks } from '@betterleaks/sdk';
 import { z } from 'zod';
 
 import { PermanentFactoryError } from '../domain/errors.js';
@@ -26,6 +20,7 @@ import {
   checkpointRecordSchema,
   type CheckpointRecord,
 } from '../domain/memory-schemas.js';
+import { loadBetterleaksNativeEngines } from './betterleaks-native.js';
 import type { SyncWorkerReply } from './redact-sync-worker.js';
 import { DEFAULT_SECRET_RULES_TOML } from './secret-rules.js';
 
@@ -55,9 +50,11 @@ export interface StripBase64ImagesResult {
 const execFileAsync = promisify(execFile);
 
 const MAX_ENGINE_INPUT_BYTES = 64 * 1024 * 1024;
+const REDACT_STREAM_BATCH_BYTES = 4 * 1024 * 1024;
 const SYNC_WORKER_TIMEOUT_MS = 30_000;
 const GITLEAKS_TIMEOUT_MS = 60_000;
 const GITLEAKS_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+const BASE64_IMAGE_PREFIX_RE = /data:image\//i;
 const BASE64_IMAGE_DATA_URI_RE =
   /data:(image\/[A-Za-z0-9.+-]+);base64,[A-Za-z0-9+/=\s]{32,}/gi;
 
@@ -466,40 +463,28 @@ async function runGitleaksScanAsync(
 
 // --- Async in-process @betterleaks/sdk engines ---
 
-let asyncRedactorPromise: Promise<Redactor> | undefined;
-let asyncScannerPromise: Promise<Scanner> | undefined;
+let asyncEnginesPromise: Promise<{ readonly scanner: Scanner; readonly redactor: Redactor }> | undefined;
 let nativeAddonUnavailable = false;
 
 async function getAsyncBetterleaksEngines(): Promise<{
   readonly scanner: Scanner;
   readonly redactor: Redactor;
 }> {
-  if (nativeAddonUnavailable || import.meta.url.startsWith('file:///$bunfs/')) {
-    nativeAddonUnavailable = true;
+  if (nativeAddonUnavailable) {
     throw new Error('Betterleaks native addon unavailable on this platform');
   }
   const { configToml } = loadSecretRulesConfig();
-  if (asyncScannerPromise === undefined) {
-    asyncScannerPromise = createScanner({
-      configToml,
-      maxDecodeDepth: 5,
+  if (asyncEnginesPromise === undefined) {
+    asyncEnginesPromise = loadBetterleaksNativeEngines(configToml, {
       maxInputBytes: MAX_ENGINE_INPUT_BYTES,
-    });
-  }
-  if (asyncRedactorPromise === undefined) {
-    asyncRedactorPromise = createRedactor({
-      configToml,
-      replacement: '[REDACTED]',
       maxDecodeDepth: 5,
-      maxInputBytes: MAX_ENGINE_INPUT_BYTES,
+      workers: Math.min(8, Math.max(2, os.availableParallelism())),
     });
   }
   try {
-    const [scanner, redactor] = await Promise.all([asyncScannerPromise, asyncRedactorPromise]);
-    return { scanner, redactor };
+    return await asyncEnginesPromise;
   } catch (err) {
-    asyncScannerPromise = undefined;
-    asyncRedactorPromise = undefined;
+    asyncEnginesPromise = undefined;
     if (isNativeAddonUnavailableError(err)) {
       nativeAddonUnavailable = true;
     }
@@ -682,23 +667,15 @@ function callSyncBridge(
 
 /** Releases cached async `@betterleaks/sdk` handles and terminates the sync worker if running. */
 export function closeSecretRedactor(): void {
-  if (asyncRedactorPromise !== undefined) {
-    void asyncRedactorPromise
-      .then((r): undefined => {
-        r.close();
+  if (asyncEnginesPromise !== undefined) {
+    void asyncEnginesPromise
+      .then((engines): undefined => {
+        engines.redactor.close();
+        engines.scanner.close();
         return undefined;
       })
       .catch((): undefined => undefined);
-    asyncRedactorPromise = undefined;
-  }
-  if (asyncScannerPromise !== undefined) {
-    void asyncScannerPromise
-      .then((s): undefined => {
-        s.close();
-        return undefined;
-      })
-      .catch((): undefined => undefined);
-    asyncScannerPromise = undefined;
+    asyncEnginesPromise = undefined;
   }
   if (syncBridge !== undefined) {
     void syncBridge.worker.terminate();
@@ -711,6 +688,9 @@ export function closeSecretRedactor(): void {
  * with a compact `[IMAGE_STRIPPED: image/<type>]` placeholder.
  */
 export function stripBase64Images(text: string): StripBase64ImagesResult {
+  if (!text.includes('data:image/') && !BASE64_IMAGE_PREFIX_RE.test(text)) {
+    return { text, strippedCount: 0 };
+  }
   let strippedCount = 0;
   const next = text.replace(BASE64_IMAGE_DATA_URI_RE, (_full, mime: string): string => {
     strippedCount += 1;
@@ -745,9 +725,10 @@ export async function redactTextAsync(text: string): Promise<string> {
 }
 
 /**
- * Streams line-oriented text or UTF-8 byte chunks through `@betterleaks/sdk`'s streaming
- * `redactLines()` (with `stripBase64Images` applied per record and `gitleaks` CLI fallback on
- * unsupported platforms). Fails closed if neither engine is available.
+ * Streams line-oriented text or UTF-8 byte chunks through `@betterleaks/sdk`'s `redactText()` in
+ * ~4 MiB complete-line batches (never splitting mid-line, with `stripBase64Images` applied per
+ * line and `gitleaks` CLI fallback on unsupported platforms). Yields exact UTF-8 redacted chunks
+ * and fails closed if neither engine is available.
  */
 export async function* redactLinesStream(
   input: TextChunks,
@@ -788,14 +769,10 @@ export async function* redactLinesStream(
     }
   };
 
+  let nativeRedactor: Redactor | undefined;
   try {
-    const { redactor } = await getAsyncBetterleaksEngines();
-    const prepared = shouldStripImages ? maybeStripInput(input) : input;
-    for await (const line of redactor.redactLines(prepared)) {
-      signal?.throwIfAborted();
-      yield line;
-    }
-    return;
+    const engines = await getAsyncBetterleaksEngines();
+    nativeRedactor = engines.redactor;
   } catch (err) {
     if (isAbortSignalError(err, signal)) {
       if (signal?.aborted === true) {
@@ -812,7 +789,32 @@ export async function* redactLinesStream(
     nativeAddonUnavailable = true;
   }
 
-  // Fallback for platforms without prebuilt @betterleaks/sdk native addon (e.g. macOS CLI):
+  if (nativeRedactor !== undefined) {
+    let batch = '';
+    let batchBytes = 0;
+    for await (const line of maybeStripInput(input)) {
+      signal?.throwIfAborted();
+      const lineBytes = Buffer.byteLength(line, 'utf8');
+      if (batchBytes > 0 && batchBytes + lineBytes > REDACT_STREAM_BATCH_BYTES) {
+        const redactedBatch = await nativeRedactor.redactText(batch);
+        signal?.throwIfAborted();
+        yield redactedBatch;
+        batch = '';
+        batchBytes = 0;
+      }
+      batch += line;
+      batchBytes += lineBytes;
+    }
+    if (batch.length > 0) {
+      signal?.throwIfAborted();
+      const redactedBatch = await nativeRedactor.redactText(batch);
+      signal?.throwIfAborted();
+      yield redactedBatch;
+    }
+    return;
+  }
+
+  // Fallback for platforms without prebuilt @betterleaks/sdk native addon:
   // batch lines in ~2 MiB chunks through `gitleaks stdin` so RSS stays bounded and fail-closed.
   const { configPath } = loadSecretRulesConfig();
   const MAX_FALLBACK_BATCH_BYTES = 2 * 1024 * 1024;

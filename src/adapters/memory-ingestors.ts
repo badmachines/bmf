@@ -25,6 +25,7 @@ import {
   type LibraryIdiomMemoryFactDraft,
 } from '../domain/library-idiom-cards.js';
 import {
+  normalizeIsoUtcTimestamp,
   stsIngestOptionsSchema,
   stsMessageEnvelopeSchema,
   stsMessageSchema,
@@ -37,6 +38,7 @@ import {
   type StsIngestOptions,
   type StsMessage,
   type StsSessionHeader,
+  type StsToolCall,
   type TrimmedTurn,
 } from '../domain/ingest-schemas.js';
 import { scanSecretPatterns, type SecretScanResult } from './redact.js';
@@ -425,82 +427,22 @@ function formatToolCallsSuffix(
   return { suffix: formatted.join('\n'), redactedCount, dropped: false };
 }
 
-/**
- * Parses and normalizes STS JSONL:
- * - Preserves `user` and `assistant` turns verbatim (after secret scan).
- * - Trims `tool` outputs to `toolOutputHeadChars` (default 500) and drops verbose `reasoningContent`.
- * - Applies `onSecret: 'redact' | 'drop'` across every turn and header text before trimming.
- */
-export function ingestStsJsonl(
-  jsonlText: string,
-  options: StsIngestOptions = {},
+function normalizeStsMessagesToResult(
+  header: StsSessionHeader | null,
+  rawMessages: readonly StsMessage[],
+  opts: StsIngestOptions,
+  fallbackHashInput: string,
 ): StsIngestResult {
-  const parsedOpts = stsIngestOptionsSchema.safeParse(options);
-  if (!parsedOpts.success) {
-    const detail = parsedOpts.error.issues
-      .map((issue) => `${issue.path.join('.') || '<options>'}: ${issue.message}`)
-      .join('; ');
-    throw new PermanentFactoryError(`Invalid STS ingest options: ${detail}`);
+  if (rawMessages.length === 0) {
+    throw new PermanentFactoryError('STS JSONL must contain at least one message');
   }
-  const opts = parsedOpts.data;
+
   const onSecret: OnSecretMode = opts.onSecret ?? 'redact';
   const toolOutputHeadChars = opts.toolOutputHeadChars ?? DEFAULT_TOOL_OUTPUT_HEAD_CHARS;
   const dropReasoning = opts.dropReasoning ?? true;
   const alreadyRedacted = opts.alreadyRedacted === true;
   const scanField = (value: string, mode: OnSecretMode = onSecret): SecretScanResult =>
     alreadyRedacted ? skipSecretScan(value) : scanAndSanitizeSecrets(value, mode);
-
-  const lines = jsonlText.replaceAll('\r\n', '\n').split('\n');
-  let header: StsSessionHeader | null = null;
-  const rawMessages: StsMessage[] = [];
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const lineNo = i + 1;
-    const trimmed = (lines[i] ?? '').trim();
-    if (trimmed.length === 0) {
-      continue;
-    }
-    let parsedJson: JsonValue;
-    try {
-      const validatedJson = z.json().safeParse(JSON.parse(trimmed));
-      if (!validatedJson.success) {
-        throw new PermanentFactoryError(`Non-JSON value in STS JSONL on line ${lineNo}`);
-      }
-      parsedJson = validatedJson.data;
-    } catch (err) {
-      if (err instanceof PermanentFactoryError) {
-        throw err;
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new PermanentFactoryError(`Invalid JSON in STS JSONL on line ${lineNo}: ${msg}`);
-    }
-
-    if (header === null && rawMessages.length === 0) {
-      const headerAttempt = stsSessionHeaderSchema.safeParse(parsedJson);
-      if (headerAttempt.success) {
-        header = headerAttempt.data;
-        continue;
-      }
-    }
-
-    const envelopeAttempt = stsMessageEnvelopeSchema.safeParse(parsedJson);
-    if (envelopeAttempt.success) {
-      rawMessages.push(envelopeAttempt.data.message);
-      continue;
-    }
-
-    const bareAttempt = stsMessageSchema.safeParse(parsedJson);
-    if (bareAttempt.success) {
-      rawMessages.push(bareAttempt.data);
-      continue;
-    }
-
-    throw new PermanentFactoryError(`Invalid STS message on line ${lineNo}`);
-  }
-
-  if (rawMessages.length === 0) {
-    throw new PermanentFactoryError('STS JSONL must contain at least one message');
-  }
 
   const repo = (opts.repo ?? header?.repo ?? '').trim().toLowerCase();
   if (repo.length === 0 || !repo.includes('/')) {
@@ -528,7 +470,7 @@ export function ingestStsJsonl(
     safeOptsConversationId = convScan.value;
   }
 
-  const externalId = safeHeaderId ?? safeOptsConversationId ?? `sts-${sha256Short(jsonlText)}`;
+  const externalId = safeHeaderId ?? safeOptsConversationId ?? `sts-${sha256Short(fallbackHashInput)}`;
   const tenantPrefix = opts.tenantId === undefined ? '' : `${opts.tenantId}:`;
   const conversationId = safeOptsConversationId ?? `sts:${tenantPrefix}${repo}:${externalId}`;
   const urlScan = sanitizeConversationUrl(
@@ -748,6 +690,175 @@ export function ingestStsJsonl(
     secretsRedacted,
     droppedTurns,
   };
+}
+
+/** Structural input matching `StsTurn` from `session-harvester.ts` without creating import cycles. */
+export interface HarvestedStsTurnInput {
+  readonly role: StsMessage['role'];
+  readonly content: string;
+  readonly toolCalls?: readonly {
+    readonly id?: string;
+    readonly name: string;
+    readonly arguments?: string;
+    readonly outputSummary?: string;
+  }[];
+  readonly toolCallId?: string;
+  readonly timestamp?: string;
+  readonly model?: string;
+}
+
+/** Structural input matching `StsSessionHeader` from `session-harvester.ts` without creating import cycles. */
+export interface HarvestedStsHeaderInput {
+  readonly harness: string;
+  readonly id: string;
+  readonly name?: string;
+  readonly summary?: string;
+  readonly cwd?: string;
+  readonly repo?: string;
+  readonly startedAt?: string;
+  readonly endedAt?: string;
+  readonly model?: string;
+}
+
+/**
+ * Converts already-parsed coordinator turns directly into normalized `TrimmedTurn[]` (and
+ * `StsIngestResult`), bypassing intermediate `JSON.stringify` + `JSON.parse` serialization.
+ */
+export function ingestHarvestedTurns(
+  header: HarvestedStsHeaderInput | null,
+  rawTurns: readonly HarvestedStsTurnInput[],
+  options: StsIngestOptions = {},
+): StsIngestResult {
+  const parsedOpts = stsIngestOptionsSchema.safeParse(options);
+  if (!parsedOpts.success) {
+    const detail = parsedOpts.error.issues
+      .map((issue) => `${issue.path.join('.') || '<options>'}: ${issue.message}`)
+      .join('; ');
+    throw new PermanentFactoryError(`Invalid STS ingest options: ${detail}`);
+  }
+  const normalizedHeader: StsSessionHeader | null =
+    header === null
+      ? null
+      : {
+          type: 'session',
+          harness: header.harness,
+          id: header.id,
+          ...(header.name === undefined ? {} : { name: header.name }),
+          ...(header.summary === undefined ? {} : { summary: header.summary }),
+          ...(header.cwd === undefined ? {} : { cwd: header.cwd }),
+          ...(header.repo === undefined ? {} : { repo: header.repo }),
+          ...(header.startedAt === undefined
+            ? {}
+            : { started_at: normalizeIsoUtcTimestamp(header.startedAt) ?? header.startedAt }),
+          ...(header.endedAt === undefined
+            ? {}
+            : { ended_at: normalizeIsoUtcTimestamp(header.endedAt) ?? header.endedAt }),
+          ...(header.model === undefined ? {} : { model: header.model }),
+        };
+
+  const messages: StsMessage[] = rawTurns.map((turn): StsMessage => {
+    const toolCalls: StsToolCall[] | undefined =
+      turn.toolCalls === undefined
+        ? undefined
+        : turn.toolCalls.map((call, idx): StsToolCall => {
+            const rawId = call.id?.trim() ?? '';
+            const rawName = call.name.trim();
+            return {
+              id: rawId.length > 0 ? rawId : `tool-${idx + 1}`,
+              name: rawName.length > 0 ? rawName : 'unknown_tool',
+              arguments: call.arguments ?? '',
+              ...(call.outputSummary === undefined ? {} : { outputSummary: call.outputSummary }),
+            };
+          });
+    const normalizedTs = normalizeIsoUtcTimestamp(turn.timestamp);
+    return {
+      role: turn.role,
+      content: turn.content,
+      ...(toolCalls === undefined ? {} : { toolCalls }),
+      ...(turn.toolCallId === undefined ? {} : { toolCallId: turn.toolCallId }),
+      ...(normalizedTs === undefined
+        ? {}
+        : { timestamp: normalizedTs }),
+      ...(turn.model === undefined ? {} : { model: turn.model }),
+    };
+  });
+
+  return normalizeStsMessagesToResult(
+    normalizedHeader,
+    messages,
+    parsedOpts.data,
+    normalizedHeader?.id ?? `turns-${messages.length}`,
+  );
+}
+
+/**
+ * Parses and normalizes STS JSONL:
+ * - Preserves `user` and `assistant` turns verbatim (after secret scan).
+ * - Trims `tool` outputs to `toolOutputHeadChars` (default 500) and drops verbose `reasoningContent`.
+ * - Applies `onSecret: 'redact' | 'drop'` across every turn and header text before trimming.
+ */
+export function ingestStsJsonl(
+  jsonlText: string,
+  options: StsIngestOptions = {},
+): StsIngestResult {
+  const parsedOpts = stsIngestOptionsSchema.safeParse(options);
+  if (!parsedOpts.success) {
+    const detail = parsedOpts.error.issues
+      .map((issue) => `${issue.path.join('.') || '<options>'}: ${issue.message}`)
+      .join('; ');
+    throw new PermanentFactoryError(`Invalid STS ingest options: ${detail}`);
+  }
+  const opts = parsedOpts.data;
+
+  const lines = jsonlText.replaceAll('\r\n', '\n').split('\n');
+  let header: StsSessionHeader | null = null;
+  const rawMessages: StsMessage[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNo = i + 1;
+    const trimmed = (lines[i] ?? '').trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    let parsedJson: JsonValue;
+    try {
+      const validatedJson = z.json().safeParse(JSON.parse(trimmed));
+      if (!validatedJson.success) {
+        throw new PermanentFactoryError(`Non-JSON value in STS JSONL on line ${lineNo}`);
+      }
+      parsedJson = validatedJson.data;
+    } catch (err) {
+      if (err instanceof PermanentFactoryError) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new PermanentFactoryError(`Invalid JSON in STS JSONL on line ${lineNo}: ${msg}`);
+    }
+
+    if (header === null && rawMessages.length === 0) {
+      const headerAttempt = stsSessionHeaderSchema.safeParse(parsedJson);
+      if (headerAttempt.success) {
+        header = headerAttempt.data;
+        continue;
+      }
+    }
+
+    const envelopeAttempt = stsMessageEnvelopeSchema.safeParse(parsedJson);
+    if (envelopeAttempt.success) {
+      rawMessages.push(envelopeAttempt.data.message);
+      continue;
+    }
+
+    const bareAttempt = stsMessageSchema.safeParse(parsedJson);
+    if (bareAttempt.success) {
+      rawMessages.push(bareAttempt.data);
+      continue;
+    }
+
+    throw new PermanentFactoryError(`Invalid STS message on line ${lineNo}`);
+  }
+
+  return normalizeStsMessagesToResult(header, rawMessages, opts, jsonlText);
 }
 
 /** Normalizes Slack mrkdwn links, user/channel mentions, and HTML entities into clean UTF-8 text. */

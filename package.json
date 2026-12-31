@@ -1,6 +1,6 @@
 {
   "name": "@badmachines/bmf",
-  "version": "2.37.3",
+  "version": "2.37.4",
   "description": "Standalone CLI client for Badmachines Factory: pre-push review, memory sync/search, work graphs, change ops, live events, and diagnostics.",
   "license": "MIT OR Apache-2.0",
   "type": "module",
@@ -29,7 +29,7 @@
     "lint": "oxlint --type-aware -c oxlintrc.jsonc src tests",
     "test:unit": "node --test 'dist/tests/*.unit.test.js'",
     "test": "bun run build && bun run test:unit",
-    "compile": "bun build --compile src/cli/factory-cli.ts --outfile bmf",
+    "compile": "bun run scripts/compile-bmf.ts",
     "start": "node dist/src/cli/factory-cli.js"
   },
   "dependencies": {

@@ -46,7 +46,7 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Compile standalone binary
-        run: bun build --compile src/cli/factory-cli.ts --outfile "${{ matrix.asset }}"
+        run: bun run compile -- --outfile "${{ matrix.asset }}"
       - name: Verify binary architecture and smoke test
         shell: bash
         env:

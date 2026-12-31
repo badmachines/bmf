@@ -17,7 +17,7 @@ import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 
-import { ingestStsJsonl } from '../adapters/memory-ingestors.js';
+import { ingestHarvestedTurns, ingestStsJsonl } from '../adapters/memory-ingestors.js';
 import {
   parseCoordinatorTranscript,
   type TranscriptFormat,
@@ -50,6 +50,7 @@ const DEFAULT_POLL_TIMEOUT_MS = 120_000;
 /** Bounded per-attempt timeout for direct presigned archive and transcript PUT uploads. */
 export const DEFAULT_PRESIGNED_PUT_TIMEOUT_MS = 120_000;
 const MAX_ARCHIVE_BLOBS_CHECK_BATCH = 256;
+const MAX_CAS_BLOB_UPLOAD_CONCURRENCY = 8;
 /** Target raw redacted byte budget per Zstd Parquet archive pack to keep RSS & pack size bounded. */
 export const DEFAULT_TARGET_PARQUET_BATCH_RAW_BYTES = 64 * 1024 * 1024;
 const BLOCKED_INTERNAL_HOST_SUFFIXES: readonly string[] = [
@@ -375,18 +376,23 @@ export async function buildParquetArchiveBatchForTranscripts(params: {
         sessionId: item.sessionId,
         onSecret: 'redact',
         alreadyRedacted: true,
+        skipStsJsonl: true,
         toolOutputHeadChars: 16 * 1024 * 1024,
       });
-      const sts = ingestStsJsonl(harvested.stsJsonl, {
-        repo: parseRepo,
-        tenantId: params.tenantId,
-        conversationId,
-        sourceUrl,
-        onSecret: 'redact',
-        alreadyRedacted: true,
-        toolOutputHeadChars: 16 * 1024 * 1024,
-      });
-      rawTurns = sts.turns;
+      if (harvested.turns.length > 0) {
+        const sts = ingestHarvestedTurns(harvested.header, harvested.turns, {
+          repo: parseRepo,
+          tenantId: params.tenantId,
+          conversationId,
+          sourceUrl,
+          onSecret: 'redact',
+          alreadyRedacted: true,
+          toolOutputHeadChars: 16 * 1024 * 1024,
+        });
+        rawTurns = sts.turns;
+      } else {
+        rawTurns = [];
+      }
     }
 
     if (rawTurns.length === 0) {
@@ -738,31 +744,82 @@ export async function uploadParquetArchiveBatch(params: {
             : initData.allowedUploadOrigins;
         const existingShas = new Set(checkParsed.data.existingSha256s);
         const uploadedTargetShas = new Set<string>();
-        for (const target of checkParsed.data.uploadTargets) {
-          const blob = blobBySha.get(target.sha256);
-          if (blob === undefined) {
-            continue;
+        const targetsToUpload = checkParsed.data.uploadTargets.filter((target): boolean =>
+          blobBySha.has(target.sha256),
+        );
+        if (targetsToUpload.length > 0) {
+          const uploadAbort = new AbortController();
+          const onOuterAbort = (): void => {
+            uploadAbort.abort(params.signal?.reason);
+          };
+          params.signal?.addEventListener('abort', onOuterAbort, { once: true });
+          const uploadSignal =
+            params.signal === undefined
+              ? uploadAbort.signal
+              : AbortSignal.any([params.signal, uploadAbort.signal]);
+          let nextTargetIdx = 0;
+          let firstUploadError: unknown;
+          let hasUploadError = false;
+          const workerCount = Math.max(
+            1,
+            Math.min(MAX_CAS_BLOB_UPLOAD_CONCURRENCY, targetsToUpload.length),
+          );
+          try {
+            const workers: Promise<void>[] = [];
+            for (let w = 0; w < workerCount; w += 1) {
+              workers.push(
+                (async (): Promise<void> => {
+                  while (!hasUploadError) {
+                    const idx = nextTargetIdx;
+                    nextTargetIdx += 1;
+                    const target = targetsToUpload[idx];
+                    if (target === undefined) {
+                      return;
+                    }
+                    const blob = blobBySha.get(target.sha256);
+                    if (blob === undefined) {
+                      continue;
+                    }
+                    try {
+                      await putBytesToPresignedArchiveUrl({
+                        rawUrl: target.url,
+                        serverUrl: params.serverUrl,
+                        allowedOrigins: blobAllowedOrigins,
+                        signedHeaders: target.headers,
+                        contentType: blob.contentType,
+                        body: blob.storedPayload,
+                        fetchFn: params.fetchFn,
+                        sleepMs: params.sleepMs,
+                        signal: uploadSignal,
+                      });
+                      uploadedTargetShas.add(blob.sha256);
+                      uploadedBlobsMetadata.push({
+                        sha256: blob.sha256,
+                        contentType: blob.contentType,
+                        compression: blob.compression,
+                        uncompressedBytes: blob.uncompressedBytes,
+                        storedBytes: blob.storedBytes,
+                        stagedObjectKey: target.stagedObjectKey,
+                      });
+                    } catch (err) {
+                      if (!hasUploadError) {
+                        hasUploadError = true;
+                        firstUploadError = err;
+                        uploadAbort.abort(err);
+                      }
+                      return;
+                    }
+                  }
+                })(),
+              );
+            }
+            await Promise.all(workers);
+          } finally {
+            params.signal?.removeEventListener('abort', onOuterAbort);
           }
-          await putBytesToPresignedArchiveUrl({
-            rawUrl: target.url,
-            serverUrl: params.serverUrl,
-            allowedOrigins: blobAllowedOrigins,
-            signedHeaders: target.headers,
-            contentType: blob.contentType,
-            body: blob.storedPayload,
-            fetchFn: params.fetchFn,
-            sleepMs: params.sleepMs,
-            ...(params.signal === undefined ? {} : { signal: params.signal }),
-          });
-          uploadedTargetShas.add(blob.sha256);
-          uploadedBlobsMetadata.push({
-            sha256: blob.sha256,
-            contentType: blob.contentType,
-            compression: blob.compression,
-            uncompressedBytes: blob.uncompressedBytes,
-            storedBytes: blob.storedBytes,
-            stagedObjectKey: target.stagedObjectKey,
-          });
+          if (hasUploadError) {
+            throw firstUploadError;
+          }
         }
         const missingShas = blobSlice
           .map((blob) => blob.sha256)

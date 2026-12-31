@@ -70,10 +70,10 @@ import {
 } from './factory-ingest-archive.js';
 
 export const MAX_INGEST_FILE_BYTES = DEFAULT_MAX_SIGNED_UPLOAD_BYTES;
-export const DEFAULT_INGEST_CONCURRENCY = 4;
-export const DEFAULT_INGEST_BATCH_SIZE = 20;
+export const DEFAULT_INGEST_CONCURRENCY = Math.min(12, Math.max(4, os.availableParallelism()));
+export const DEFAULT_INGEST_BATCH_SIZE = 64;
 /** Maximum raw on-disk byte budget staged into memory per ingest batch before packing. */
-export const DEFAULT_MAX_STAGING_BATCH_RAW_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_MAX_STAGING_BATCH_RAW_BYTES = 64 * 1024 * 1024;
 const HEAD_SCAN_BYTES = 64 * 1024;
 const DEFAULT_POLL_TIMEOUT_MS = 120_000;
 const INITIAL_POLL_DELAY_MS = 500;
@@ -1691,7 +1691,8 @@ export async function stageClientRedactedTranscript(
 
   const fileStream = fsSync.createReadStream(sourceFilePath);
   const onAbort = (): void => {
-    fileStream.destroy(options.signal?.reason instanceof Error ? options.signal.reason : undefined);
+    fileStream.on('error', (): void => undefined);
+    fileStream.destroy();
   };
   options.signal?.addEventListener('abort', onAbort, { once: true });
   try {
@@ -2846,98 +2847,54 @@ export async function runFactoryIngest(
             batchSize,
             DEFAULT_MAX_STAGING_BATCH_RAW_BYTES,
           );
-          for (const chunk of stagedChunks) {
-            if (isAborted()) {
-              break;
-            }
-            const useR2Parquet = archiveMode === 'parquet';
-
-            // Direct-to-R2 Zstd Parquet + CAS Blob path (zero 25 MiB cap, zero WorkOS Bearer token to R2).
-            if (useR2Parquet && groupTenantId !== undefined) {
-              const parquetCandidates: RedactedTranscriptForParquet[] = [];
-              const entryByPath = new Map(chunk.map((c) => [c.discovered.filePath, c]));
-              let stagedInChunk = 0;
-              await runWithBoundedConcurrency(
-                chunk,
-                concurrency,
-                async ({
-                  discovered,
-                  displayRepo,
-                  attributedRepo,
-                  tenantScopeKind,
-                  ledgerRepoKey,
-                  rawSizeBytes,
-                  mtimeMs,
-                }): Promise<void> => {
-                  if (isAborted()) {
-                    return;
-                  }
-                  let outcome: IngestFileItemResult | undefined;
-                  try {
-                    const existingEntry = ledger.entries[discovered.sessionId];
-                    if (
-                      !force &&
-                      existingEntry !== undefined &&
-                      existingEntry.repo === ledgerRepoKey &&
-                      existingEntry.byteOffset === rawSizeBytes &&
-                      existingEntry.mtimeMs === mtimeMs
-                    ) {
-                      outcome = {
-                        filePath: discovered.filePath,
-                        harness: discovered.harness,
-                        sessionId: discovered.sessionId,
-                        ...(displayRepo === undefined ? {} : { repo: displayRepo }),
-                        sizeBytes: existingEntry.sizeBytes,
-                        sha256: existingEntry.sha256,
-                        byteOffset: rawSizeBytes,
-                        mtimeMs,
-                        ...(existingEntry.lastRecordIndex === undefined
-                          ? {}
-                          : { lastRecordIndex: existingEntry.lastRecordIndex }),
-                        ...(existingEntry.archivePackId === undefined
-                          ? {}
-                          : { archivePackId: existingEntry.archivePackId }),
-                        status: 'unchanged',
-                        ...(existingEntry.temporalWorkflowId === undefined
-                          ? {}
-                          : { temporalWorkflowId: existingEntry.temporalWorkflowId }),
-                        ...(existingEntry.conversationId === undefined
-                          ? {}
-                          : { conversationId: existingEntry.conversationId }),
-                      };
-                    } else {
-                      emitStatus(
-                        `Redacting ${completedItems}/${eligibleItems.length} (batch ${stagedInChunk + 1}/${chunk.length})`,
-                        {
-                          ...(displayRepo === undefined ? {} : { repo: displayRepo }),
-                          filePath: discovered.filePath,
-                        },
-                      );
-                      const staged = await stageClientRedactedTranscript(discovered.filePath, {
-                        persistTempFile: false,
-                        collectText: true,
-                        ...(options.signal === undefined ? {} : { signal: options.signal }),
-                      });
-                      stagedInChunk += 1;
+          if (archiveMode === 'parquet' && groupTenantId !== undefined) {
+            const packUploadConcurrency = Math.max(1, Math.min(3, concurrency));
+            const perChunkStageConcurrency = Math.max(
+              2,
+              Math.ceil(concurrency / packUploadConcurrency),
+            );
+            await runWithBoundedConcurrency(
+              stagedChunks,
+              packUploadConcurrency,
+              async (chunk): Promise<void> => {
+                if (isAborted()) {
+                  return;
+                }
+                const parquetCandidates: RedactedTranscriptForParquet[] = [];
+                const entryByPath = new Map(chunk.map((c) => [c.discovered.filePath, c]));
+                let stagedInChunk = 0;
+                await runWithBoundedConcurrency(
+                  chunk,
+                  perChunkStageConcurrency,
+                  async ({
+                    discovered,
+                    displayRepo,
+                    attributedRepo,
+                    tenantScopeKind,
+                    ledgerRepoKey,
+                    rawSizeBytes,
+                    mtimeMs,
+                  }): Promise<void> => {
+                    if (isAborted()) {
+                      return;
+                    }
+                    let outcome: IngestFileItemResult | undefined;
+                    try {
+                      const existingEntry = ledger.entries[discovered.sessionId];
                       if (
                         !force &&
                         existingEntry !== undefined &&
-                        existingEntry.sha256 === staged.sha256 &&
-                        existingEntry.repo === ledgerRepoKey
+                        existingEntry.repo === ledgerRepoKey &&
+                        existingEntry.byteOffset === rawSizeBytes &&
+                        existingEntry.mtimeMs === mtimeMs
                       ) {
-                        await persistLedgerCursorUpgrade(
-                          discovered.sessionId,
-                          existingEntry,
-                          rawSizeBytes,
-                          mtimeMs,
-                        );
                         outcome = {
                           filePath: discovered.filePath,
                           harness: discovered.harness,
                           sessionId: discovered.sessionId,
                           ...(displayRepo === undefined ? {} : { repo: displayRepo }),
-                          sizeBytes: staged.sizeBytes,
-                          sha256: staged.sha256,
+                          sizeBytes: existingEntry.sizeBytes,
+                          sha256: existingEntry.sha256,
                           byteOffset: rawSizeBytes,
                           mtimeMs,
                           ...(existingEntry.lastRecordIndex === undefined
@@ -2955,182 +2912,238 @@ export async function runFactoryIngest(
                             : { conversationId: existingEntry.conversationId }),
                         };
                       } else {
-                        parquetCandidates.push({
-                          filePath: discovered.filePath,
-                          harness: discovered.harness,
-                          sessionId: discovered.sessionId,
-                          ...(uploadRepo === undefined ? {} : { repo: uploadRepo }),
-                          ...(attributedRepo === undefined ? {} : { attributedRepo }),
-                          ...(tenantScopeKind === undefined ? {} : { tenantScopeKind }),
-                          sha256: staged.sha256,
-                          sizeBytes: staged.sizeBytes,
-                          mtimeMs,
-                          ...(discovered.commitSha === undefined
-                            ? {}
-                            : { commitSha: discovered.commitSha }),
-                          redactedText: staged.redactedText ?? '',
-                          redactedByEdge: staged.redactedByEdge,
-                        });
                         emitStatus(
-                          `Staged ${stagedInChunk}/${chunk.length} (${completedItems}/${eligibleItems.length} done)`,
+                          `Redacting ${completedItems}/${eligibleItems.length} (batch ${stagedInChunk + 1}/${chunk.length})`,
                           {
                             ...(displayRepo === undefined ? {} : { repo: displayRepo }),
                             filePath: discovered.filePath,
                           },
                         );
+                        const staged = await stageClientRedactedTranscript(discovered.filePath, {
+                          persistTempFile: false,
+                          collectText: true,
+                          ...(options.signal === undefined ? {} : { signal: options.signal }),
+                        });
+                        stagedInChunk += 1;
+                        if (
+                          !force &&
+                          existingEntry !== undefined &&
+                          existingEntry.sha256 === staged.sha256 &&
+                          existingEntry.repo === ledgerRepoKey
+                        ) {
+                          await persistLedgerCursorUpgrade(
+                            discovered.sessionId,
+                            existingEntry,
+                            rawSizeBytes,
+                            mtimeMs,
+                          );
+                          outcome = {
+                            filePath: discovered.filePath,
+                            harness: discovered.harness,
+                            sessionId: discovered.sessionId,
+                            ...(displayRepo === undefined ? {} : { repo: displayRepo }),
+                            sizeBytes: staged.sizeBytes,
+                            sha256: staged.sha256,
+                            byteOffset: rawSizeBytes,
+                            mtimeMs,
+                            ...(existingEntry.lastRecordIndex === undefined
+                              ? {}
+                              : { lastRecordIndex: existingEntry.lastRecordIndex }),
+                            ...(existingEntry.archivePackId === undefined
+                              ? {}
+                              : { archivePackId: existingEntry.archivePackId }),
+                            status: 'unchanged',
+                            ...(existingEntry.temporalWorkflowId === undefined
+                              ? {}
+                              : { temporalWorkflowId: existingEntry.temporalWorkflowId }),
+                            ...(existingEntry.conversationId === undefined
+                              ? {}
+                              : { conversationId: existingEntry.conversationId }),
+                          };
+                        } else {
+                          parquetCandidates.push({
+                            filePath: discovered.filePath,
+                            harness: discovered.harness,
+                            sessionId: discovered.sessionId,
+                            ...(uploadRepo === undefined ? {} : { repo: uploadRepo }),
+                            ...(attributedRepo === undefined ? {} : { attributedRepo }),
+                            ...(tenantScopeKind === undefined ? {} : { tenantScopeKind }),
+                            sha256: staged.sha256,
+                            sizeBytes: staged.sizeBytes,
+                            mtimeMs,
+                            ...(discovered.commitSha === undefined
+                              ? {}
+                              : { commitSha: discovered.commitSha }),
+                            redactedText: staged.redactedText ?? '',
+                            redactedByEdge: staged.redactedByEdge,
+                          });
+                          emitStatus(
+                            `Staged ${stagedInChunk}/${chunk.length} (${completedItems}/${eligibleItems.length} done)`,
+                            {
+                              ...(displayRepo === undefined ? {} : { repo: displayRepo }),
+                              filePath: discovered.filePath,
+                            },
+                          );
+                        }
                       }
+                    } catch (err) {
+                      if (isAborted()) {
+                        return;
+                      }
+                      outcome = {
+                        filePath: discovered.filePath,
+                        harness: discovered.harness,
+                        sessionId: discovered.sessionId,
+                        ...(displayRepo === undefined ? {} : { repo: displayRepo }),
+                        status: 'failed',
+                        error: err instanceof Error ? err.message : String(err),
+                      };
                     }
+                    if (outcome !== undefined) {
+                      processedResults.push(outcome);
+                      emitDone(outcome);
+                    }
+                  },
+                );
+
+                if (isAborted() || parquetCandidates.length === 0) {
+                  return;
+                }
+
+                const subBatches = partitionParquetCandidatesByRawBytes(parquetCandidates);
+
+                for (let batchIdx = 0; batchIdx < subBatches.length; batchIdx += 1) {
+                  if (isAborted()) {
+                    return;
+                  }
+                  const subBatch = subBatches[batchIdx];
+                  if (subBatch === undefined || subBatch.length === 0) {
+                    continue;
+                  }
+                  emitStatus(
+                    `Packing & uploading ${subBatch.length} ${subBatch.length === 1 ? 'file' : 'files'} (${completedItems}/${eligibleItems.length})`,
+                    uploadRepo === undefined ? undefined : { repo: uploadRepo },
+                  );
+                  try {
+                    const parquetOutcome = await uploadParquetArchiveBatch({
+                      mcpClient: activeMcpClient,
+                      serverUrl: activeServerUrl,
+                      tenantId: groupTenantId,
+                      ...(uploadRepo === undefined ? {} : { repo: uploadRepo }),
+                      items: subBatch,
+                      noWait,
+                      fetchFn,
+                      sleepMs,
+                      nowMs,
+                      ...(options.pollTimeoutMs === undefined
+                        ? {}
+                        : { pollTimeoutMs: options.pollTimeoutMs }),
+                      ...(options.pollIntervalMs === undefined
+                        ? {}
+                        : { pollIntervalMs: options.pollIntervalMs }),
+                      ...(options.signal === undefined ? {} : { signal: options.signal }),
+                    });
+
+                    if (parquetOutcome.kind === 'completed') {
+                      for (let idx = 0; idx < subBatch.length; idx += 1) {
+                        const candidate = subBatch[idx];
+                        if (candidate === undefined) {
+                          continue;
+                        }
+                        const metaEntry = entryByPath.get(candidate.filePath);
+                        const displayRepo = metaEntry?.displayRepo;
+                        const ledgerRepoKey =
+                          metaEntry?.ledgerRepoKey ?? uploadRepo ?? '__tenant__:home';
+                        const itemTurns =
+                          parquetOutcome.itemTurnCountBySessionId.get(candidate.sessionId) ?? 0;
+                        const lastRec =
+                          parquetOutcome.itemLastRecordIndexBySessionId.get(candidate.sessionId);
+                        const rawFileBytes = metaEntry?.rawSizeBytes ?? candidate.sizeBytes;
+                        const itemOutcome: IngestFileItemResult = {
+                          filePath: candidate.filePath,
+                          harness: candidate.harness,
+                          sessionId: candidate.sessionId,
+                          ...(displayRepo === undefined ? {} : { repo: displayRepo }),
+                          sizeBytes: candidate.sizeBytes,
+                          sha256: candidate.sha256,
+                          byteOffset: rawFileBytes,
+                          mtimeMs: candidate.mtimeMs,
+                          ...(lastRec === undefined ? {} : { lastRecordIndex: lastRec }),
+                          archivePackId: parquetOutcome.archivePackId,
+                          status: parquetOutcome.status,
+                          ...(parquetOutcome.skippedReason === undefined
+                            ? {}
+                            : { reason: parquetOutcome.skippedReason }),
+                          ...(parquetOutcome.error === undefined
+                            ? {}
+                            : { error: parquetOutcome.error }),
+                          ...(parquetOutcome.temporalWorkflowId === undefined
+                            ? {}
+                            : { temporalWorkflowId: parquetOutcome.temporalWorkflowId }),
+                          ...(idx === 0 && parquetOutcome.conversationId !== undefined
+                            ? { conversationId: parquetOutcome.conversationId }
+                            : { conversationId: `session:${groupTenantId}:${candidate.sessionId}` }),
+                          turnsIngested: itemTurns,
+                          ...(idx === 0 && parquetOutcome.factsWritten !== undefined
+                            ? { factsWritten: parquetOutcome.factsWritten }
+                            : {}),
+                          ...(idx === 0 && parquetOutcome.edgesWritten !== undefined
+                            ? { edgesWritten: parquetOutcome.edgesWritten }
+                            : {}),
+                          ...(idx === 0 && parquetOutcome.chunksPendingEmbedding !== undefined
+                            ? { chunksPendingEmbedding: parquetOutcome.chunksPendingEmbedding }
+                            : {}),
+                          ...(parquetOutcome.embeddingsDeferred === undefined
+                            ? {}
+                            : { embeddingsDeferred: parquetOutcome.embeddingsDeferred }),
+                          ...(parquetOutcome.embedError === undefined
+                            ? {}
+                            : { embedError: parquetOutcome.embedError }),
+                          ...(parquetOutcome.redacted === undefined
+                            ? {}
+                            : { redacted: parquetOutcome.redacted }),
+                        };
+                        await persistTerminalLedgerEntry(itemOutcome, ledgerRepoKey);
+                        processedResults.push(itemOutcome);
+                        emitDone(itemOutcome);
+                      }
+                      continue;
+                    }
+
+                    // Server explicitly reported `archive_unconfigured`: fail closed with zero silent downgrade.
+                    throw new PermanentFactoryError(
+                      'Server does not have R2/S3 archive storage configured (archive_unconfigured)',
+                    );
                   } catch (err) {
                     if (isAborted()) {
                       return;
                     }
-                    outcome = {
-                      filePath: discovered.filePath,
-                      harness: discovered.harness,
-                      sessionId: discovered.sessionId,
-                      ...(displayRepo === undefined ? {} : { repo: displayRepo }),
-                      status: 'failed',
-                      error: err instanceof Error ? err.message : String(err),
-                    };
-                  }
-                  if (outcome !== undefined) {
-                    processedResults.push(outcome);
-                    emitDone(outcome);
-                  }
-                },
-              );
-
-              if (isAborted() || parquetCandidates.length === 0) {
-                continue;
-              }
-
-              const subBatches = partitionParquetCandidatesByRawBytes(parquetCandidates);
-
-              for (let batchIdx = 0; batchIdx < subBatches.length; batchIdx += 1) {
-                if (isAborted()) {
-                  break;
-                }
-                const subBatch = subBatches[batchIdx];
-                if (subBatch === undefined || subBatch.length === 0) {
-                  continue;
-                }
-                emitStatus(
-                  `Packing & uploading ${subBatch.length} ${subBatch.length === 1 ? 'file' : 'files'} (${completedItems}/${eligibleItems.length})`,
-                  uploadRepo === undefined ? undefined : { repo: uploadRepo },
-                );
-                try {
-                  const parquetOutcome = await uploadParquetArchiveBatch({
-                    mcpClient: activeMcpClient,
-                    serverUrl: activeServerUrl,
-                    tenantId: groupTenantId,
-                    ...(uploadRepo === undefined ? {} : { repo: uploadRepo }),
-                    items: subBatch,
-                    noWait,
-                    fetchFn,
-                    sleepMs,
-                    nowMs,
-                    ...(options.pollTimeoutMs === undefined
-                      ? {}
-                      : { pollTimeoutMs: options.pollTimeoutMs }),
-                    ...(options.pollIntervalMs === undefined
-                      ? {}
-                      : { pollIntervalMs: options.pollIntervalMs }),
-                    ...(options.signal === undefined ? {} : { signal: options.signal }),
-                  });
-
-                  if (parquetOutcome.kind === 'completed') {
-                    for (let idx = 0; idx < subBatch.length; idx += 1) {
-                      const candidate = subBatch[idx];
-                      if (candidate === undefined) {
-                        continue;
-                      }
-                      const metaEntry = entryByPath.get(candidate.filePath);
-                      const displayRepo = metaEntry?.displayRepo;
-                      const ledgerRepoKey = metaEntry?.ledgerRepoKey ?? uploadRepo ?? '__tenant__:home';
-                      const itemTurns =
-                        parquetOutcome.itemTurnCountBySessionId.get(candidate.sessionId) ?? 0;
-                      const lastRec =
-                        parquetOutcome.itemLastRecordIndexBySessionId.get(candidate.sessionId);
-                      const rawFileBytes = metaEntry?.rawSizeBytes ?? candidate.sizeBytes;
-                      const itemOutcome: IngestFileItemResult = {
+                    const message = err instanceof Error ? err.message : String(err);
+                    for (const candidate of subBatch) {
+                      const displayRepo = entryByPath.get(candidate.filePath)?.displayRepo;
+                      const failedOutcome: IngestFileItemResult = {
                         filePath: candidate.filePath,
                         harness: candidate.harness,
                         sessionId: candidate.sessionId,
                         ...(displayRepo === undefined ? {} : { repo: displayRepo }),
                         sizeBytes: candidate.sizeBytes,
                         sha256: candidate.sha256,
-                        byteOffset: rawFileBytes,
-                        mtimeMs: candidate.mtimeMs,
-                        ...(lastRec === undefined ? {} : { lastRecordIndex: lastRec }),
-                        archivePackId: parquetOutcome.archivePackId,
-                        status: parquetOutcome.status,
-                        ...(parquetOutcome.skippedReason === undefined
-                          ? {}
-                          : { reason: parquetOutcome.skippedReason }),
-                        ...(parquetOutcome.error === undefined
-                          ? {}
-                          : { error: parquetOutcome.error }),
-                        ...(parquetOutcome.temporalWorkflowId === undefined
-                          ? {}
-                          : { temporalWorkflowId: parquetOutcome.temporalWorkflowId }),
-                        ...(idx === 0 && parquetOutcome.conversationId !== undefined
-                          ? { conversationId: parquetOutcome.conversationId }
-                          : { conversationId: `session:${groupTenantId}:${candidate.sessionId}` }),
-                        turnsIngested: itemTurns,
-                        ...(idx === 0 && parquetOutcome.factsWritten !== undefined
-                          ? { factsWritten: parquetOutcome.factsWritten }
-                          : {}),
-                        ...(idx === 0 && parquetOutcome.edgesWritten !== undefined
-                          ? { edgesWritten: parquetOutcome.edgesWritten }
-                          : {}),
-                        ...(idx === 0 && parquetOutcome.chunksPendingEmbedding !== undefined
-                          ? { chunksPendingEmbedding: parquetOutcome.chunksPendingEmbedding }
-                          : {}),
-                        ...(parquetOutcome.embeddingsDeferred === undefined
-                          ? {}
-                          : { embeddingsDeferred: parquetOutcome.embeddingsDeferred }),
-                        ...(parquetOutcome.embedError === undefined
-                          ? {}
-                          : { embedError: parquetOutcome.embedError }),
-                        ...(parquetOutcome.redacted === undefined
-                          ? {}
-                          : { redacted: parquetOutcome.redacted }),
+                        status: 'failed',
+                        error: message,
                       };
-                      await persistTerminalLedgerEntry(itemOutcome, ledgerRepoKey);
-                      processedResults.push(itemOutcome);
-                      emitDone(itemOutcome);
+                      processedResults.push(failedOutcome);
+                      emitDone(failedOutcome);
                     }
-                    continue;
-                  }
-
-                  // Server explicitly reported `archive_unconfigured`: fail closed with zero silent downgrade.
-                  throw new PermanentFactoryError(
-                    'Server does not have R2/S3 archive storage configured (archive_unconfigured)',
-                  );
-                } catch (err) {
-                  if (isAborted()) {
-                    break;
-                  }
-                  const message = err instanceof Error ? err.message : String(err);
-                  for (const candidate of subBatch) {
-                    const displayRepo = entryByPath.get(candidate.filePath)?.displayRepo;
-                    const failedOutcome: IngestFileItemResult = {
-                      filePath: candidate.filePath,
-                      harness: candidate.harness,
-                      sessionId: candidate.sessionId,
-                      ...(displayRepo === undefined ? {} : { repo: displayRepo }),
-                      sizeBytes: candidate.sizeBytes,
-                      sha256: candidate.sha256,
-                      status: 'failed',
-                      error: message,
-                    };
-                    processedResults.push(failedOutcome);
-                    emitDone(failedOutcome);
                   }
                 }
-              }
+              },
+            );
+            continue;
+          }
 
-              continue;
+          for (const chunk of stagedChunks) {
+            if (isAborted()) {
+              break;
             }
 
             if (uploadRepo === undefined) {

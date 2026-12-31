@@ -186,6 +186,11 @@ export interface ParseCoordinatorTranscriptOptions {
    * Defaults to `false` so direct callers stay fail-closed.
    */
   readonly alreadyRedacted?: boolean;
+  /**
+   * When `true`, skips serializing `stsJsonl` (leaving it `''`) for callers that consume
+   * `turns` directly without an intermediate `JSON.stringify` + `JSON.parse` round-trip.
+   */
+  readonly skipStsJsonl?: boolean;
 }
 
 /** Options accepted by `harvestSessionDirectory`. */
@@ -2026,10 +2031,13 @@ function finalizeHarvestedSession(
     turnsDropped,
   };
 
-  const jsonlLines = [
-    JSON.stringify(header),
-    ...sanitizedTurns.map((turn) => JSON.stringify({ type: 'message', message: turn })),
-  ];
+  const stsJsonl =
+    options.skipStsJsonl === true
+      ? ''
+      : `${[
+          JSON.stringify(header),
+          ...sanitizedTurns.map((turn) => JSON.stringify({ type: 'message', message: turn })),
+        ].join('\n')}\n`;
   const sanitizedFragments = sanitizedTurns.flatMap((turn) => [
     turn.content,
     ...(turn.toolCalls ?? []).map((call) => call.arguments ?? ''),
@@ -2044,7 +2052,7 @@ function finalizeHarvestedSession(
     ...(state.isSidechain ? { isSidechain: true } : {}),
     header,
     turns: sanitizedTurns,
-    stsJsonl: `${jsonlLines.join('\n')}\n`,
+    stsJsonl,
     touchedFiles: extractTouchedFiles(sanitizedTurns, state.cwd, options.gitRoot),
     commitShas: extractCommitShas(sanitizedFragments),
     ...(tokenUsage === undefined ? {} : { tokenUsage }),
