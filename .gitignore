@@ -1,0 +1,8 @@
+node_modules/
+dist/
+/bmf
+/bmf-*
+*.log
+.DS_Store
+.env
+.env.*

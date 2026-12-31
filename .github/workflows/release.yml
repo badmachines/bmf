@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset: bmf-linux-x64
+            os: ubuntu-24.04
+            expected_file: "ELF 64-bit.*x86-64"
+          - asset: bmf-linux-arm64
+            os: ubuntu-24.04-arm
+            expected_file: "ELF 64-bit.*ARM aarch64"
+          - asset: bmf-darwin-arm64
+            os: macos-15
+            expected_file: "Mach-O 64-bit.*arm64"
+          - asset: bmf-darwin-x64
+            os: macos-15-intel
+            expected_file: "Mach-O 64-bit.*x86_64"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+      - name: Verify tag matches package.json version
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg_version="$(bun -e "console.log(require('./package.json').version)")"
+          expected_tag="v${pkg_version}"
+          if [ "${GITHUB_REF_NAME}" != "${expected_tag}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package.json version ${expected_tag}" >&2
+            exit 1
+          fi
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Compile standalone binary
+        run: bun build --compile src/cli/factory-cli.ts --outfile "${{ matrix.asset }}"
+      - name: Verify binary architecture and smoke test
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          EXPECTED_FILE: ${{ matrix.expected_file }}
+        run: |
+          set -euo pipefail
+          chmod 0755 "${ASSET}"
+          file_desc="$(file "${ASSET}")"
+          echo "${file_desc}"
+          if ! printf '%s\n' "${file_desc}" | grep -Eq "${EXPECTED_FILE}"; then
+            echo "Binary file output did not match expected pattern: ${EXPECTED_FILE}" >&2
+            exit 1
+          fi
+          "./${ASSET}" --version
+          "./${ASSET}" --help >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS and include install.sh
+        run: |
+          set -euo pipefail
+          cp install.sh artifacts/install.sh
+          cd artifacts
+          chmod 0755 bmf-* install.sh
+          sha256sum bmf-linux-x64 bmf-linux-arm64 bmf-darwin-arm64 bmf-darwin-x64 > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            -R "${GITHUB_REPOSITORY}" \
+            artifacts/bmf-linux-x64 \
+            artifacts/bmf-linux-arm64 \
+            artifacts/bmf-darwin-arm64 \
+            artifacts/bmf-darwin-x64 \
+            artifacts/SHA256SUMS \
+            artifacts/install.sh \
+            --title "bmf ${GITHUB_REF_NAME}" \
+            --generate-notes
+      - name: Update Homebrew tap (badmachines/homebrew-bmf)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping Homebrew tap update."
+            exit 0
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          sha_linux_x64="$(awk '$2 == "bmf-linux-x64" {print $1}' artifacts/SHA256SUMS)"
+          sha_linux_arm64="$(awk '$2 == "bmf-linux-arm64" {print $1}' artifacts/SHA256SUMS)"
+          sha_darwin_arm64="$(awk '$2 == "bmf-darwin-arm64" {print $1}' artifacts/SHA256SUMS)"
+          sha_darwin_x64="$(awk '$2 == "bmf-darwin-x64" {print $1}' artifacts/SHA256SUMS)"
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/badmachines/homebrew-bmf.git" tap
+          mkdir -p tap/Formula
+          cat > tap/Formula/bmf.rb <<EOF
+          class Bmf < Formula
+            desc "Standalone CLI client for Badmachines Factory"
+            homepage "https://github.com/badmachines/bmf"
+            version "${version}"
+            license any_of: ["MIT", "Apache-2.0"]
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/badmachines/bmf/releases/download/${GITHUB_REF_NAME}/bmf-darwin-arm64"
+                sha256 "${sha_darwin_arm64}"
+              else
+                url "https://github.com/badmachines/bmf/releases/download/${GITHUB_REF_NAME}/bmf-darwin-x64"
+                sha256 "${sha_darwin_x64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/badmachines/bmf/releases/download/${GITHUB_REF_NAME}/bmf-linux-arm64"
+                sha256 "${sha_linux_arm64}"
+              else
+                url "https://github.com/badmachines/bmf/releases/download/${GITHUB_REF_NAME}/bmf-linux-x64"
+                sha256 "${sha_linux_x64}"
+              end
+            end
+
+            def install
+              bin.install Dir["bmf-*"].first => "bmf"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/bmf --version")
+            end
+          end
+          EOF
+          cd tap
+          git config user.name "badmachines-bot"
+          git config user.email "bot@badmachines.ai"
+          git add Formula/bmf.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "bmf ${GITHUB_REF_NAME}"
+            git push origin HEAD
+          fi
