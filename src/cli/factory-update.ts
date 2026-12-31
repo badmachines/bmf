@@ -2,10 +2,9 @@
  * @fileoverview Generic, self-contained `bmf update` implementation.
  *
  * Auto-detects install method from `fs.realpathSync(process.argv[1])`:
- *   1. Homebrew (`/Cellar/bmf/`)
+ *   1. Global package manager (`node_modules/@badmachines/bmf`: `bun` or `npm`)
  *   2. Git source checkout (`.git` at package root; fails fast if dirty)
- *   3. Global package manager (`node_modules/@badmachines/bmf`: `bun` or `npm`)
- *   4. Standalone binary (GitHub Release asset + strict `SHA256SUMS` verification
+ *   3. Standalone binary (GitHub Release asset + strict `SHA256SUMS` verification
  *      and atomic mode-`0755` rename)
  */
 
@@ -38,7 +37,7 @@ const UPDATE_PROCESS_TIMEOUT_MS = 180_000;
 const SEMVER_TAG_RE = /^v?(\d+)\.(\d+)\.(\d+)$/;
 
 /** Detected installation method for the running `bmf` binary. */
-export type BmfInstallMethod = 'homebrew' | 'git' | 'global_bun' | 'global_npm' | 'standalone';
+export type BmfInstallMethod = 'git' | 'global_bun' | 'global_npm' | 'standalone';
 
 /** Resolved installation metadata for the running `bmf` executable. */
 export interface DetectedBmfInstall {
@@ -208,10 +207,6 @@ export function detectBmfInstallMethod(
 ): DetectedBmfInstall {
   const executablePath = resolveRealExecutablePath(rawExecutablePath);
   const normalized = executablePath.replaceAll('\\', '/');
-
-  if (normalized.includes('/Cellar/bmf/')) {
-    return { method: 'homebrew', executablePath };
-  }
 
   if (normalized.includes('/node_modules/@badmachines/bmf')) {
     const isBun =
@@ -394,65 +389,6 @@ export async function runBmfUpdate(options: BmfUpdateOptions = {}): Promise<BmfU
   const requestedTag =
     options.targetVersion === undefined ? undefined : normalizeTagVersion(options.targetVersion);
   const install = detectBmfInstallMethod(options.executablePath);
-
-  if (install.method === 'homebrew') {
-    const command = 'brew upgrade badmachines/bmf/bmf';
-    const release = await fetchGithubRelease({
-      repo,
-      ...(requestedTag === undefined ? {} : { targetTag: requestedTag }),
-      env,
-      fetchFn,
-      timeoutMs,
-    });
-    const latestTag = normalizeTagVersion(release.tag_name);
-    const updateAvailable =
-      requestedTag !== undefined ? currentTag !== latestTag : isNewerVersion(currentTag, latestTag);
-
-    if (checkOnly || !updateAvailable) {
-      return {
-        ok: true,
-        method: 'homebrew',
-        repo,
-        currentVersion: currentTag,
-        latestVersion: latestTag,
-        updateAvailable,
-        updated: false,
-        checkOnly,
-        executablePath: install.executablePath,
-        command,
-        message: updateAvailable
-          ? `Run '${command}' to update bmf ${currentTag} → ${latestTag}`
-          : `bmf ${currentTag} is up to date`,
-      };
-    }
-
-    const res = await runner({
-      bin: 'brew',
-      argv: ['upgrade', 'badmachines/bmf/bmf'],
-      cwd: path.dirname(install.executablePath),
-      env: buildScrubbedEnv(env),
-      timeoutMs: UPDATE_PROCESS_TIMEOUT_MS,
-    });
-    if (res.exitCode !== 0) {
-      throw new PermanentFactoryError(
-        formatUpdateSubprocessError('Homebrew upgrade failed', res, env),
-      );
-    }
-
-    return {
-      ok: true,
-      method: 'homebrew',
-      repo,
-      currentVersion: currentTag,
-      latestVersion: latestTag,
-      updateAvailable: true,
-      updated: true,
-      checkOnly: false,
-      executablePath: install.executablePath,
-      command,
-      message: `Updated bmf ${currentTag} → ${latestTag} via Homebrew`,
-    };
-  }
 
   if (install.method === 'global_bun' || install.method === 'global_npm') {
     const release = await fetchGithubRelease({

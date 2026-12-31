@@ -21,12 +21,6 @@ BMF_VERSION=v2.37.0 BMF_INSTALL_DIR="$HOME/.local/bin" \
 
 The installer downloads `bmf-<os>-<arch>` and `SHA256SUMS` from GitHub Releases over HTTPS (TLS 1.2+ with redirect-downgrade protection), strictly verifies the SHA-256 digest (`sha256sum` or `shasum -a 256`), and installs atomically with mode `0755`.
 
-### Homebrew
-
-```sh
-brew install badmachines/bmf/bmf
-```
-
 ### Package manager (Node.js >= 24)
 
 ```sh

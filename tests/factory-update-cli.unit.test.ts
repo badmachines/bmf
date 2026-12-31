@@ -1,6 +1,6 @@
 /**
  * @fileoverview Hermetic unit tests for `bmf update` (`src/cli/factory-update.ts`).
- * Covers install-method detection (Homebrew, git, global bun/npm, standalone),
+ * Covers install-method detection (git, global bun/npm, standalone),
  * `--check` read-only mode, dirty git checkout refusal, SHA-256 mismatch & missing
  * checksum fail-closed behavior, atomic mode-0755 standalone replacement, and `--json`.
  */
@@ -43,11 +43,7 @@ const releaseFetch = async (): Promise<Response> =>
   });
 
 describe('bmf update', () => {
-  it('detects Homebrew, global bun/npm, git source checkout, and standalone binary installs', () => {
-    assert.equal(
-      detectBmfInstallMethod('/opt/homebrew/Cellar/bmf/2.36.2/bin/bmf', noGit).method,
-      'homebrew',
-    );
+  it('detects global bun/npm, git source checkout, and standalone binary installs', () => {
     assert.equal(
       detectBmfInstallMethod(
         '/home/dev/.bun/install/global/node_modules/@badmachines/bmf/dist/src/cli/factory-cli.js',
@@ -84,7 +80,7 @@ describe('bmf update', () => {
     assert.equal(parseSha256Sums(content, 'bmf-win32-x64.exe'), null);
   });
 
-  it('supports --check read-only mode and --json purity for Homebrew and global bun installs', async () => {
+  it('supports --check read-only mode and --json purity for standalone and global bun installs', async () => {
     const ran: string[] = [];
     const runner = async (opts: RunProcessOptions): Promise<RunProcessResult> => {
       ran.push(`${opts.bin} ${opts.argv.join(' ')}`);
@@ -93,7 +89,7 @@ describe('bmf update', () => {
 
     let jsonOut = '';
     const code = await runFactoryCli(['update', '--check', '--json'], {
-      updateExecutablePath: '/opt/homebrew/Cellar/bmf/2.36.2/bin/bmf',
+      updateExecutablePath: '/usr/local/bin/bmf',
       updateCurrentVersion: '2.36.2',
       fetchFn: releaseFetch,
       processRunner: runner,
@@ -106,11 +102,15 @@ describe('bmf update', () => {
     assert.equal(ran.length, 0);
     const parsed: unknown = JSON.parse(jsonOut);
     assert.ok(typeof parsed === 'object' && parsed !== null);
-    assert.ok('method' in parsed && parsed.method === 'homebrew');
+    assert.ok('method' in parsed && parsed.method === 'standalone');
     assert.ok('repo' in parsed && parsed.repo === 'badmachines/bmf');
     assert.ok('updateAvailable' in parsed && parsed.updateAvailable === true);
     assert.ok('updated' in parsed && parsed.updated === false);
-    assert.ok('command' in parsed && parsed.command === 'brew upgrade badmachines/bmf/bmf');
+    assert.ok(
+      'assetName' in parsed &&
+        typeof parsed.assetName === 'string' &&
+        parsed.assetName.startsWith('bmf-'),
+    );
 
     const bunReport = await runBmfUpdate({
       executablePath:
@@ -329,7 +329,7 @@ describe('bmf update', () => {
     let out = '';
     const code = await runFactoryCli(['update', '--check'], {
       env: { GITHUB_TOKEN: secret },
-      updateExecutablePath: '/opt/homebrew/Cellar/bmf/2.36.2/bin/bmf',
+      updateExecutablePath: '/usr/local/bin/bmf',
       updateCurrentVersion: '2.36.2',
       isTty: false,
       fetchFn: async (): Promise<Response> =>
