@@ -1,7 +1,8 @@
 /**
  * @fileoverview Generic, self-contained `bmf update` implementation.
  *
- * Auto-detects install method from `fs.realpathSync(process.argv[1])`:
+ * Auto-detects install method from `fs.realpathSync(process.argv[1])` (falling back
+ * to `process.execPath` when Bun compiled binaries report a virtual `/$bunfs/` path):
  *   1. Global package manager (`node_modules/@badmachines/bmf`: `bun` or `npm`)
  *   2. Git source checkout (`.git` at package root; fails fast if dirty)
  *   3. Standalone binary (GitHub Release asset + strict `SHA256SUMS` verification
@@ -168,9 +169,21 @@ function normalizeTagVersion(raw: string): string {
   return parsed.tag;
 }
 
-function resolveRealExecutablePath(rawPath: string | undefined): string {
-  const candidate = rawPath ?? process.argv[1];
-  if (candidate === undefined || candidate.trim().length === 0) {
+function isBunVirtualPath(candidate: string): boolean {
+  const normalized = candidate.trim().replaceAll('\\', '/');
+  return normalized.startsWith('/$bunfs/') || /^[a-zA-Z]:\/~BUN\//.test(normalized);
+}
+
+function resolveRealExecutablePath(
+  rawPath: string | undefined,
+  execPath: string = process.execPath,
+): string {
+  const rawCandidate = rawPath ?? process.argv[1];
+  const candidate =
+    rawCandidate === undefined || rawCandidate.trim().length === 0 || isBunVirtualPath(rawCandidate)
+      ? execPath
+      : rawCandidate;
+  if (candidate.trim().length === 0) {
     throw new PermanentFactoryError('Cannot determine running bmf executable path');
   }
   try {
@@ -204,8 +217,9 @@ function findGitPackageRoot(
 export function detectBmfInstallMethod(
   rawExecutablePath?: string,
   existsSyncFn: (targetPath: string) => boolean = fsSync.existsSync,
+  execPath: string = process.execPath,
 ): DetectedBmfInstall {
-  const executablePath = resolveRealExecutablePath(rawExecutablePath);
+  const executablePath = resolveRealExecutablePath(rawExecutablePath, execPath);
   const normalized = executablePath.replaceAll('\\', '/');
 
   if (normalized.includes('/node_modules/@badmachines/bmf')) {

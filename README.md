@@ -15,7 +15,7 @@ curl -fsSL https://github.com/badmachines/bmf/releases/latest/download/install.s
 Override version or install directory via environment variables:
 
 ```sh
-BMF_VERSION=v2.37.1 BMF_INSTALL_DIR="$HOME/.local/bin" \
+BMF_VERSION=v2.37.2 BMF_INSTALL_DIR="$HOME/.local/bin" \
   curl -fsSL https://github.com/badmachines/bmf/releases/latest/download/install.sh | sh
 ```
 

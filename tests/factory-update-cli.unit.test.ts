@@ -343,4 +343,22 @@ describe('bmf update', () => {
     assert.equal(out.includes(secret), false);
     assert.ok(out.includes('Next: bmf update --check'));
   });
+
+  it('resolves Bun compiled virtual /$bunfs/ and ~BUN paths to process.execPath', () => {
+    const linuxResolved = detectBmfInstallMethod(
+      '/$bunfs/root/bmf-linux-x64',
+      noGit,
+      '/home/dev/.local/bin/bmf',
+    );
+    assert.equal(linuxResolved.method, 'standalone');
+    assert.equal(linuxResolved.executablePath, '/home/dev/.local/bin/bmf');
+
+    const windowsResolved = detectBmfInstallMethod(
+      'B:\\~BUN\\root\\bmf-win32-x64.exe',
+      noGit,
+      '/home/dev/.local/bin/bmf',
+    );
+    assert.equal(windowsResolved.method, 'standalone');
+    assert.equal(windowsResolved.executablePath, '/home/dev/.local/bin/bmf');
+  });
 });
