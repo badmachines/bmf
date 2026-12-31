@@ -18,6 +18,11 @@ import { isEmbeddedBetterleaksAddonRegistered } from '../adapters/betterleaks-na
 import { GithubChangeOpsAdapter } from '../adapters/github-change-ops.js';
 import { createGhGraphqlTransport, GithubWorkGraphAdapter } from '../adapters/github-work-graph.js';
 import { TRANSCRIPT_FORMATS, type TranscriptFormat } from '../adapters/session-harvester.js';
+import {
+  extractCliErrorType,
+  resolveCliCommandName,
+  runWithCliTelemetry,
+} from '../observability/cli-telemetry.js';
 import { BMF_PACKAGE_VERSION } from '../version.js';
 import type { ChangeReviewHostPort } from '../domain/change-ops.js';
 import { PermanentFactoryError } from '../domain/errors.js';
@@ -2927,25 +2932,43 @@ export async function runFactoryCli(
     return 0;
   }
 
-  return runEffectCli(createFactoryCliCommand(deps), argv, {
-    version: BMF_PACKAGE_VERSION,
-    writeStdout,
-    writeStderr,
-    emptyArgsExitCode: 0,
-    onDomainError: (err): number | undefined => {
-      const handled = tryFormatWorkGraphError(err, argv.includes('--json'), writeStderr);
-      if (handled !== undefined) {
-        return handled;
-      }
-      if (!argv.includes('--json')) {
-        const scrubbed = scrubCliText(errorMessage(err), argv);
-        const nextCommand = inferNextBmfCommand(scrubbed);
-        writeStderr(`${scrubbed}\nNext: ${nextCommand}\n`);
-        return 1;
-      }
-      return undefined;
+  const commandName = resolveCliCommandName(argv);
+  return runWithCliTelemetry(
+    {
+      command: commandName,
+      env: deps.env ?? process.env,
     },
-  });
+    async (session): Promise<number> => {
+      try {
+        const exitCode = await runEffectCli(createFactoryCliCommand(deps), argv, {
+          version: BMF_PACKAGE_VERSION,
+          writeStdout,
+          writeStderr,
+          emptyArgsExitCode: 0,
+          onDomainError: (err): number | undefined => {
+            const handled = tryFormatWorkGraphError(err, argv.includes('--json'), writeStderr);
+            if (handled !== undefined) {
+              return handled;
+            }
+            if (!argv.includes('--json')) {
+              const scrubbed = scrubCliText(errorMessage(err), argv);
+              const nextCommand = inferNextBmfCommand(scrubbed);
+              writeStderr(`${scrubbed}\nNext: ${nextCommand}\n`);
+              return 1;
+            }
+            return undefined;
+          },
+        });
+        session.finish(exitCode, exitCode === 0 ? undefined : 'exit_nonzero');
+        return exitCode;
+      } catch (err: unknown) {
+        session.finish(1, extractCliErrorType(err));
+        throw err;
+      } finally {
+        await session.flush();
+      }
+    },
+  );
 }
 
 function isDirectEntrypoint(): boolean {

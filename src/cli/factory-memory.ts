@@ -11,6 +11,7 @@ import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 
 import { PermanentFactoryError } from '../domain/errors.js';
+import { withCliTraceparent } from '../observability/cli-telemetry.js';
 import { repoSlugSchema } from '../domain/schemas.js';
 import { tenantIdSchema } from '../domain/tenant-schemas.js';
 import type {
@@ -224,11 +225,11 @@ export async function runBmfMemoryReset(
   // Phase 1: Dry-run blast-radius preview + signed confirmationToken.
   const dryRunResponse = await fetchFn(`${serverUrl}${resetPath}`, {
     method: 'POST',
-    headers: {
+    headers: withCliTraceparent({
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
       Accept: 'application/json',
-    },
+    }),
     body: JSON.stringify({
       dryRun: true,
       ...(scope.repo === undefined ? {} : { repo: scope.repo }),
@@ -311,11 +312,11 @@ export async function runBmfMemoryReset(
   // Phase 3: Commit reset using the signed confirmationToken.
   const executeResponse = await fetchFn(`${serverUrl}${resetPath}`, {
     method: 'POST',
-    headers: {
+    headers: withCliTraceparent({
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
       Accept: 'application/json',
-    },
+    }),
     body: JSON.stringify({
       confirmationToken: preview.confirmationToken,
       reason,

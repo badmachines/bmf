@@ -8,6 +8,7 @@ import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 
 import { PermanentFactoryError } from '../domain/errors.js';
+import { withCliTraceparent } from '../observability/cli-telemetry.js';
 import { MEMORY_FACT_KINDS, type MemoryFactKind } from '../domain/memory-schemas.js';
 import { tenantIdSchema } from '../domain/tenant-schemas.js';
 import type { FactoryAuthOptions } from './factory-auth.js';
@@ -151,11 +152,11 @@ export async function runBmfMemorySearch(
 
   const response = await fetchFn(`${serverUrl}${searchPath}`, {
     method: 'POST',
-    headers: {
+    headers: withCliTraceparent({
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
       Accept: 'application/json',
-    },
+    }),
     body: JSON.stringify({
       repo,
       queryText: query,

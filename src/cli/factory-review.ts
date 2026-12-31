@@ -38,6 +38,11 @@ import {
 } from '../adapters/process.js';
 import { PermanentFactoryError, TransientFactoryError } from '../domain/errors.js';
 import {
+  recordReviewVerdictMetric,
+  withCliChildSpan,
+  withCliTraceparent,
+} from '../observability/cli-telemetry.js';
+import {
   assertAgentPayloadWithinCap,
   evaluateFactoryHandoffGate,
   factoryHandoffEnvelopeSchema,
@@ -1448,7 +1453,7 @@ export async function runBmfReviewStatus(
 
   const response = await fetchFn(statusUrl.toString(), {
     method: 'GET',
-    headers,
+    headers: withCliTraceparent(headers),
     redirect: 'error',
     signal: buildRequestSignal(options.timeoutMs ?? REVIEW_HTTP_TIMEOUT_MS, options.signal),
   });
@@ -1614,7 +1619,8 @@ async function loadAndValidateReceipt(options: {
 export async function runBmfReviewSubmit(
   options: BmfReviewSubmitOptions,
 ): Promise<BmfReviewSubmitReport> {
-  const cwd = options.cwd ?? process.cwd();
+  return withCliChildSpan('bmf.review.submit', undefined, async (): Promise<BmfReviewSubmitReport> => {
+    const cwd = options.cwd ?? process.cwd();
   const env = options.env ?? process.env;
   const fetchFn: FetchLike = options.fetchFn ?? fetch;
 
@@ -1680,7 +1686,7 @@ export async function runBmfReviewSubmit(
 
   const response = await fetchFn(`${auth.serverUrl}/api/v1/review/prepush/submit`, {
     method: 'POST',
-    headers,
+    headers: withCliTraceparent(headers),
     redirect: 'error',
     signal: buildRequestSignal(options.timeoutMs ?? REVIEW_HTTP_TIMEOUT_MS, options.signal),
     body: JSON.stringify({
@@ -1723,6 +1729,7 @@ export async function runBmfReviewSubmit(
   }
 
   const data = parsed.data;
+  recordReviewVerdictMetric(data.verdict, 'submit');
   return {
     ok: true,
     serverUrl: auth.serverUrl,
@@ -1745,6 +1752,7 @@ export async function runBmfReviewSubmit(
     reviewer: receipt.reviewer,
     attestation: data.attestation,
   };
+  });
 }
 
 function mapMappedFactoryFindingToReviewFinding(finding: MappedFactoryFinding): ReviewFinding {
@@ -2596,7 +2604,8 @@ export async function loadLocalReviewTomlDefaults(
 export async function runBmfReviewRun(
   options: BmfReviewRunOptions = {},
 ): Promise<BmfReviewRunReport> {
-  const cwd = options.cwd ?? process.cwd();
+  return withCliChildSpan('bmf.review.run', undefined, async (): Promise<BmfReviewRunReport> => {
+    const cwd = options.cwd ?? process.cwd();
   const env = options.env ?? process.env;
   const fetchFn: FetchLike = options.fetchFn ?? fetch;
   const runner = options.runner ?? runProcess;
@@ -2692,7 +2701,7 @@ export async function runBmfReviewRun(
 
     const response = await fetchFn(`${auth.serverUrl}/api/v1/review/prepush`, {
       method: 'POST',
-      headers,
+      headers: withCliTraceparent(headers),
       redirect: 'error',
       signal: buildRequestSignal(options.timeoutMs ?? SERVER_REVIEW_TIMEOUT_MS, options.signal),
       body: JSON.stringify({
@@ -2746,6 +2755,7 @@ export async function runBmfReviewRun(
       ...(options.model === undefined ? {} : { model: options.model }),
     });
 
+    recordReviewVerdictMetric(serverData.verdict, 'server');
     return {
       ok: true,
       mode: 'server',
@@ -2981,6 +2991,7 @@ export async function runBmfReviewRun(
     });
   }
 
+  recordReviewVerdictMetric(poolResult.verdict, 'local');
   return {
     ok: true,
     mode: 'local',
@@ -3008,6 +3019,7 @@ export async function runBmfReviewRun(
     attempts: poolResult.attempts,
     ...(submission === undefined ? {} : { submission }),
   };
+  });
 }
 
 function buildGitPushEnv(

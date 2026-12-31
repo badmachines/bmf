@@ -21,8 +21,16 @@ import {
   type CheckpointRecord,
 } from '../domain/memory-schemas.js';
 import { loadBetterleaksNativeEngines } from './betterleaks-native.js';
+import type { RedactionEngineKind } from '../observability/cli-telemetry.js';
 import type { SyncWorkerReply } from './redact-sync-worker.js';
 import { DEFAULT_SECRET_RULES_TOML } from './secret-rules.js';
+
+let lastRedactionEngine: RedactionEngineKind | undefined;
+
+/** Returns the redaction engine used by the most recent `redactLinesStream` call, if any. */
+export function getLastRedactionEngine(): RedactionEngineKind | undefined {
+  return lastRedactionEngine;
+}
 
 export type SecretScanMode = 'redact' | 'drop';
 export type SecretMarkerStyle = 'upper' | 'tag';
@@ -792,6 +800,7 @@ export async function* redactLinesStream(
   }
 
   if (nativeRedactor !== undefined) {
+    lastRedactionEngine = 'betterleaks_native';
     const maxInFlight = Math.max(
       1,
       Math.min(MAX_REDACT_STREAM_CONCURRENCY, os.availableParallelism()),
@@ -842,6 +851,7 @@ export async function* redactLinesStream(
 
   // Fallback for platforms without prebuilt @betterleaks/sdk native addon:
   // batch lines in ~2 MiB chunks through `gitleaks stdin` so RSS stays bounded and fail-closed.
+  lastRedactionEngine = 'gitleaks_fallback';
   const { configPath } = loadSecretRulesConfig();
   const MAX_FALLBACK_BATCH_BYTES = 2 * 1024 * 1024;
   let batch = '';

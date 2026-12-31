@@ -4,4 +4,4 @@
  */
 
 /** Published `@badmachines/bmf` package version. */
-export const BMF_PACKAGE_VERSION = '2.37.5';
+export const BMF_PACKAGE_VERSION = '2.38.0';

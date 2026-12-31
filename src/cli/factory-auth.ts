@@ -31,6 +31,7 @@ import open from 'open';
 import { z } from 'zod';
 
 import { PermanentFactoryError } from '../domain/errors.js';
+import { withCliTraceparent } from '../observability/cli-telemetry.js';
 import {
   assertHttpsOrLoopbackHttpUrl,
   isLoopbackHostname,
@@ -638,7 +639,7 @@ async function fetchCliAuthConfig(
   try {
     response = await fetchFn(url, {
       method: 'GET',
-      headers: { accept: 'application/json' },
+      headers: withCliTraceparent({ accept: 'application/json' }),
       signal: AbortSignal.timeout(DEFAULT_HTTP_TIMEOUT_MS),
     });
   } catch {
@@ -794,10 +795,10 @@ async function loginWithDeviceAuthorization(params: {
   });
   const initResponse = await params.fetchFn(deviceEndpoint, {
     method: 'POST',
-    headers: {
+    headers: withCliTraceparent({
       'content-type': 'application/x-www-form-urlencoded',
       accept: 'application/json',
-    },
+    }),
     body: initBody,
     signal: params.signal ?? AbortSignal.timeout(DEFAULT_HTTP_TIMEOUT_MS),
   });
@@ -891,10 +892,10 @@ async function loginWithDeviceAuthorization(params: {
 
     const pollResponse = await params.fetchFn(tokenEndpoint, {
       method: 'POST',
-      headers: {
+      headers: withCliTraceparent({
         'content-type': 'application/x-www-form-urlencoded',
         accept: 'application/json',
-      },
+      }),
       body: pollBody,
       signal: pollSignal,
     });
@@ -1494,10 +1495,10 @@ export async function runFactoryLogout(
       });
       const response = await fetchFn(safeRevocationEndpoint, {
         method: 'POST',
-        headers: {
+        headers: withCliTraceparent({
           'content-type': 'application/x-www-form-urlencoded',
           accept: 'application/json',
-        },
+        }),
         body: revokeBody,
         signal: AbortSignal.timeout(DEFAULT_HTTP_TIMEOUT_MS),
       });

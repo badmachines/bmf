@@ -24,6 +24,8 @@ import path from 'node:path';
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 
+import { withCliTraceparent } from '../observability/cli-telemetry.js';
+
 import {
   isBlockedGitEnvKey,
   ProcessTimeoutError,
@@ -356,10 +358,10 @@ export async function resolveBmfEventsTenantId(params: {
   const endpointPath = '/v1/auth/me';
   const response = await params.fetchFn(`${params.serverUrl}${endpointPath}`, {
     method: 'GET',
-    headers: {
+    headers: withCliTraceparent({
       Authorization: `Bearer ${params.accessToken}`,
       Accept: 'application/json',
-    },
+    }),
     redirect: 'error',
     signal: createRequestAbortSignal(AUTH_ME_TIMEOUT_MS, params.signal),
   });
@@ -1222,7 +1224,7 @@ export async function consumeEventsStreamLoop(
     try {
       const response = await params.fetchFn(streamUrl, {
         method: 'GET',
-        headers,
+        headers: withCliTraceparent(headers),
         redirect: 'error',
         signal: params.signal,
       });

@@ -32,6 +32,7 @@ import {
   type RunProcessResult,
 } from '../adapters/process.js';
 import { PermanentFactoryError } from '../domain/errors.js';
+import { withCliTraceparent } from '../observability/cli-telemetry.js';
 import { normalizeRepoPath } from '../domain/path-policy.js';
 import {
   computePrDeltaDigest,
@@ -799,7 +800,7 @@ async function fetchTextWithTimeout(params: {
     async (checkSignal): Promise<BoundedHttpTextResponse> => {
       const response = await params.fetchFn(params.url, {
         method: 'GET',
-        headers: params.headers,
+        headers: withCliTraceparent(params.headers),
         redirect: 'error',
         signal: createRequestAbortSignal(params.timeoutMs, checkSignal),
       });

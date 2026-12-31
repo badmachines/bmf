@@ -25,8 +25,17 @@ import { opencodeProvider } from 'huihua/providers/opencode';
 import { z } from 'zod';
 
 import {
+  getLastRedactionEngine,
   redactLinesStream,
 } from '../adapters/redact.js';
+import {
+  applyCliTraceparentHeader,
+  recordIngestBytesMetric,
+  recordIngestFilesMetric,
+  recordIngestRedactionEngine,
+  withCliChildSpan,
+  withCliTraceparent,
+} from '../observability/cli-telemetry.js';
 import {
   detectTranscriptFormat,
   TRANSCRIPT_FORMATS,
@@ -67,6 +76,7 @@ import {
   uploadParquetArchiveBatch,
   validateDirectArchiveUploadUrl,
   type RedactedTranscriptForParquet,
+  type UploadParquetArchiveBatchOutcome,
   type ValidateUploadTargetUrlOptions,
 } from './factory-ingest-archive.js';
 
@@ -1440,7 +1450,7 @@ export async function fetchTenantRegisteredScope(params: {
 
   const meRes = await params.fetchFn(`${baseUrl}/v1/auth/me`, {
     method: 'GET',
-    headers,
+    headers: withCliTraceparent(headers),
     redirect: 'error',
     signal: requestSignal,
   });
@@ -1539,7 +1549,7 @@ export async function fetchTenantRegisteredScope(params: {
       `${baseUrl}/v1/tenants/${encodeURIComponent(tenantId)}/repositories`,
       {
         method: 'GET',
-        headers,
+        headers: withCliTraceparent(headers),
         redirect: 'error',
         signal: requestSignal,
       },
@@ -1688,88 +1698,99 @@ export async function stageClientRedactedTranscript(
     readonly signal?: AbortSignal;
   },
 ): Promise<RedactedTranscriptStageResult> {
-  options.signal?.throwIfAborted();
-  const hash = crypto.createHash('sha256');
-  let sizeBytes = 0;
-  let tempFilePath: string | undefined;
-  let gzipStream: zlib.Gzip | undefined;
-  let writeStream: fsSync.WriteStream | undefined;
-  let writeDone: Promise<void> | undefined;
-  const collectedParts: string[] = [];
-
-  if (options.persistTempFile) {
-    tempFilePath = path.join(
-      os.tmpdir(),
-      `factory-redacted-${process.pid}-${crypto.randomBytes(8).toString('hex')}.tmp.gz`,
-    );
-    gzipStream = zlib.createGzip({ level: 6 });
-    writeStream = fsSync.createWriteStream(tempFilePath, { flags: 'wx', mode: 0o600 });
-    writeDone = finished(writeStream);
-    void writeDone.catch((): void => undefined);
-    gzipStream.pipe(writeStream);
-    gzipStream.on('error', (err): void => {
-      writeStream?.destroy(err);
-    });
-  }
-
-  const fileStream = fsSync.createReadStream(sourceFilePath);
-  const onAbort = (): void => {
-    fileStream.on('error', (): void => undefined);
-    fileStream.destroy();
-  };
-  options.signal?.addEventListener('abort', onAbort, { once: true });
-  try {
-    for await (const redactedLine of redactLinesStream(fileStream, {
-      stripImages: true,
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-    })) {
+  return withCliChildSpan(
+    'bmf.ingest.redact',
+    undefined,
+    async (): Promise<RedactedTranscriptStageResult> => {
       options.signal?.throwIfAborted();
-      const chunkBuf = Buffer.from(redactedLine, 'utf8');
-      hash.update(chunkBuf);
-      sizeBytes += chunkBuf.length;
-      if (options.collectText === true) {
-        collectedParts.push(redactedLine);
+      const hash = crypto.createHash('sha256');
+      let sizeBytes = 0;
+      let tempFilePath: string | undefined;
+      let gzipStream: zlib.Gzip | undefined;
+      let writeStream: fsSync.WriteStream | undefined;
+      let writeDone: Promise<void> | undefined;
+      const collectedParts: string[] = [];
+
+      if (options.persistTempFile) {
+        tempFilePath = path.join(
+          os.tmpdir(),
+          `factory-redacted-${process.pid}-${crypto.randomBytes(8).toString('hex')}.tmp.gz`,
+        );
+        gzipStream = zlib.createGzip({ level: 6 });
+        writeStream = fsSync.createWriteStream(tempFilePath, { flags: 'wx', mode: 0o600 });
+        writeDone = finished(writeStream);
+        void writeDone.catch((): void => undefined);
+        gzipStream.pipe(writeStream);
+        gzipStream.on('error', (err): void => {
+          writeStream?.destroy(err);
+        });
       }
-      if (gzipStream !== undefined) {
-        if (!gzipStream.write(chunkBuf)) {
-          await once(gzipStream, 'drain');
-        }
-      }
-    }
-    if (gzipStream !== undefined && writeDone !== undefined && tempFilePath !== undefined) {
-      gzipStream.end();
-      await writeDone;
-      await fs.chmod(tempFilePath, 0o600);
-      const stat = await fs.stat(tempFilePath);
-      return {
-        sha256: hash.digest('hex'),
-        sizeBytes,
-        compressedSizeBytes: stat.size,
-        tempFilePath,
-        ...(options.collectText === true ? { redactedText: collectedParts.join('') } : {}),
-        redactedByEdge: true,
+
+      const fileStream = fsSync.createReadStream(sourceFilePath);
+      const onAbort = (): void => {
+        fileStream.on('error', (): void => undefined);
+        fileStream.destroy();
       };
-    }
-    return {
-      sha256: hash.digest('hex'),
-      sizeBytes,
-      ...(options.collectText === true ? { redactedText: collectedParts.join('') } : {}),
-      redactedByEdge: true,
-    };
-  } catch (err) {
-    fileStream.destroy();
-    gzipStream?.destroy();
-    writeStream?.destroy();
-    if (writeDone !== undefined) {
-      await writeDone.catch((): void => undefined);
-    }
-    if (tempFilePath !== undefined) {
-      await fs.unlink(tempFilePath).catch((): void => undefined);
-    }
-    throw err;
-  } finally {
-    options.signal?.removeEventListener('abort', onAbort);
-  }
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+      try {
+        for await (const redactedLine of redactLinesStream(fileStream, {
+          stripImages: true,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        })) {
+          options.signal?.throwIfAborted();
+          const chunkBuf = Buffer.from(redactedLine, 'utf8');
+          hash.update(chunkBuf);
+          sizeBytes += chunkBuf.length;
+          if (options.collectText === true) {
+            collectedParts.push(redactedLine);
+          }
+          if (gzipStream !== undefined) {
+            if (!gzipStream.write(chunkBuf)) {
+              await once(gzipStream, 'drain');
+            }
+          }
+        }
+        const activeEngine = getLastRedactionEngine();
+        if (activeEngine !== undefined) {
+          recordIngestRedactionEngine(activeEngine);
+        }
+        recordIngestBytesMetric(sizeBytes);
+        if (gzipStream !== undefined && writeDone !== undefined && tempFilePath !== undefined) {
+          gzipStream.end();
+          await writeDone;
+          await fs.chmod(tempFilePath, 0o600);
+          const stat = await fs.stat(tempFilePath);
+          return {
+            sha256: hash.digest('hex'),
+            sizeBytes,
+            compressedSizeBytes: stat.size,
+            tempFilePath,
+            ...(options.collectText === true ? { redactedText: collectedParts.join('') } : {}),
+            redactedByEdge: true,
+          };
+        }
+        return {
+          sha256: hash.digest('hex'),
+          sizeBytes,
+          ...(options.collectText === true ? { redactedText: collectedParts.join('') } : {}),
+          redactedByEdge: true,
+        };
+      } catch (err) {
+        fileStream.destroy();
+        gzipStream?.destroy();
+        writeStream?.destroy();
+        if (writeDone !== undefined) {
+          await writeDone.catch((): void => undefined);
+        }
+        if (tempFilePath !== undefined) {
+          await fs.unlink(tempFilePath).catch((): void => undefined);
+        }
+        throw err;
+      } finally {
+        options.signal?.removeEventListener('abort', onAbort);
+      }
+    },
+  );
 }
 
 interface PreparedUploadItem {
@@ -2053,7 +2074,7 @@ function buildMcpAuthHeaders(
   ) {
     headers.set('X-Factory-Tenant-Id', targetTenantId);
   }
-  return headers;
+  return applyCliTraceparentHeader(headers);
 }
 
 function buildItemResultFromFinalize(
@@ -2217,15 +2238,20 @@ export async function runFactoryIngest(
   }
 
   options.onProgress?.({ stage: 'discovering' });
-  const discoveredFiles: readonly DiscoveredTranscriptFile[] =
-    options.filePath !== undefined
-      ? [await discoverExplicitSingleFile(options.filePath, options.harness)]
-      : await discoverAllLocalTranscripts({
-          homeDir,
-          platform,
-          ...(options.harness === undefined ? {} : { harnessFilter: options.harness }),
-          includeSubagents: options.includeSubagents ?? false,
-        });
+  const discoveredFiles: readonly DiscoveredTranscriptFile[] = await withCliChildSpan(
+    'bmf.ingest.discover',
+    undefined,
+    async (): Promise<readonly DiscoveredTranscriptFile[]> =>
+      options.filePath !== undefined
+        ? [await discoverExplicitSingleFile(options.filePath, options.harness)]
+        : discoverAllLocalTranscripts({
+            homeDir,
+            platform,
+            ...(options.harness === undefined ? {} : { harnessFilter: options.harness }),
+            includeSubagents: options.includeSubagents ?? false,
+          }),
+  );
+  recordIngestFilesMetric('discovered', discoveredFiles.length);
   if (isAborted()) {
     return {
       ok: false,
@@ -3080,24 +3106,29 @@ export async function runFactoryIngest(
                     uploadRepo === undefined ? undefined : { repo: uploadRepo },
                   );
                   try {
-                    const parquetOutcome = await uploadParquetArchiveBatch({
-                      mcpClient: activeMcpClient,
-                      serverUrl: activeServerUrl,
-                      tenantId: groupTenantId,
-                      ...(uploadRepo === undefined ? {} : { repo: uploadRepo }),
-                      items: subBatch,
-                      wait: false,
-                      fetchFn,
-                      sleepMs,
-                      nowMs,
-                      ...(options.pollTimeoutMs === undefined
-                        ? {}
-                        : { pollTimeoutMs: options.pollTimeoutMs }),
-                      ...(options.pollIntervalMs === undefined
-                        ? {}
-                        : { pollIntervalMs: options.pollIntervalMs }),
-                      ...(options.signal === undefined ? {} : { signal: options.signal }),
-                    });
+                    const parquetOutcome = await withCliChildSpan(
+                      'bmf.ingest.pack_upload',
+                      { 'bmf.ingest.mode': 'parquet' },
+                      async (): Promise<UploadParquetArchiveBatchOutcome> =>
+                        uploadParquetArchiveBatch({
+                          mcpClient: activeMcpClient,
+                          serverUrl: activeServerUrl,
+                          tenantId: groupTenantId,
+                          ...(uploadRepo === undefined ? {} : { repo: uploadRepo }),
+                          items: subBatch,
+                          wait: false,
+                          fetchFn,
+                          sleepMs,
+                          nowMs,
+                          ...(options.pollTimeoutMs === undefined
+                            ? {}
+                            : { pollTimeoutMs: options.pollTimeoutMs }),
+                          ...(options.pollIntervalMs === undefined
+                            ? {}
+                            : { pollIntervalMs: options.pollIntervalMs }),
+                          ...(options.signal === undefined ? {} : { signal: options.signal }),
+                        }),
+                    );
 
                     if (parquetOutcome.kind === 'completed') {
                       const willPollLater = wait && parquetOutcome.status === 'processing';
@@ -3692,6 +3723,12 @@ export async function runFactoryIngest(
       workflowIdSet.add(entry.temporalWorkflowId);
     }
   }
+
+  recordIngestFilesMetric('ingested', ingested);
+  recordIngestFilesMetric('processing', processing);
+  recordIngestFilesMetric('unchanged', unchanged);
+  recordIngestFilesMetric('skipped', skipped);
+  recordIngestFilesMetric('failed', failed);
 
   const cancelled = isAborted();
   return {

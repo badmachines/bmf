@@ -12,6 +12,7 @@ import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 
 import { PermanentFactoryError } from '../domain/errors.js';
+import { withCliTraceparent } from '../observability/cli-telemetry.js';
 import { jsonObjectSchema } from '../domain/ingest-schemas.js';
 import { tenantIdSchema } from '../domain/tenant-schemas.js';
 import type { TemporalQueueWorkflowSummary } from '../contracts/platform.js';
@@ -315,10 +316,10 @@ export async function fetchPlatformOperation(params: {
 }): Promise<PlatformOperationRecord> {
   const response = await params.fetchFn(`${params.serverUrl}${params.path}`, {
     method: 'GET',
-    headers: {
+    headers: withCliTraceparent({
       Authorization: `Bearer ${params.accessToken}`,
       Accept: 'application/json',
-    },
+    }),
     redirect: 'error',
     signal: createRequestAbortSignal(
       params.timeoutMs ?? DEFAULT_PLATFORM_HTTP_TIMEOUT_MS,
@@ -396,10 +397,10 @@ export async function runBmfPlatformHealth(
 
   const response = await fetchFn(`${serverUrl}${endpointPath}`, {
     method: 'GET',
-    headers: {
+    headers: withCliTraceparent({
       Authorization: `Bearer ${accessToken}`,
       Accept: 'application/json',
-    },
+    }),
     redirect: 'error',
     signal: createRequestAbortSignal(
       options.timeoutMs ?? DEFAULT_PLATFORM_HTTP_TIMEOUT_MS,
@@ -476,10 +477,10 @@ export async function runBmfPlatformQueues(
 
   const response = await fetchFn(`${serverUrl}${endpointPath}`, {
     method: 'GET',
-    headers: {
+    headers: withCliTraceparent({
       Authorization: `Bearer ${accessToken}`,
       Accept: 'application/json',
-    },
+    }),
     redirect: 'error',
     signal: createRequestAbortSignal(
       options.timeoutMs ?? DEFAULT_PLATFORM_HTTP_TIMEOUT_MS,
@@ -568,10 +569,10 @@ export async function runBmfPlatformOps(
 
   const response = await fetchFn(`${serverUrl}${endpointPath}`, {
     method: 'GET',
-    headers: {
+    headers: withCliTraceparent({
       Authorization: `Bearer ${accessToken}`,
       Accept: 'application/json',
-    },
+    }),
     redirect: 'error',
     signal: createRequestAbortSignal(
       options.timeoutMs ?? DEFAULT_PLATFORM_HTTP_TIMEOUT_MS,
