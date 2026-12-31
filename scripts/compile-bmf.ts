@@ -68,15 +68,42 @@ function main(): void {
   const platformPkgJson = path.join(platformPkgDir, 'package.json');
   const sdkPkgJson = path.join(sdkDir, 'package.json');
 
-  if (!fsSync.existsSync(addonPath)) {
-    throw new Error(
-      `Missing native betterleaks addon at '${addonPath}'. Install optional dependencies for ${sdkPkgName}.`,
-    );
-  }
-  if (!fsSync.existsSync(platformPkgJson)) {
-    throw new Error(`Missing platform package manifest at '${platformPkgJson}'.`);
-  }
+  const nativeAdapterPath = path.join(repoRoot, 'src', 'adapters', 'betterleaks-native.ts');
+  const cliEntryPath = path.join(repoRoot, 'src', 'cli', 'factory-cli.ts');
+  const runnerEntryPath = path.join(repoRoot, 'src', 'cli', 'effect-cli-runner.ts');
+  const resolvedOutfile = path.resolve(outfile);
   const sdkVersion = readPackageVersion(sdkPkgJson);
+
+  // `@betterleaks/sdk@2.0.3` publishes native addons for linux-x64 and linux-arm64 only;
+  // darwin packages are not published at 2.0.3 (and older RCs fail version checks).
+  // Require the addon loudly on Linux, and build macOS cleanly with the fail-closed gitleaks
+  // CLI batched fallback until upstream publishes matching darwin addons.
+  if (!fsSync.existsSync(addonPath) || !fsSync.existsSync(platformPkgJson)) {
+    if (platform === 'linux') {
+      throw new Error(
+        `Missing native betterleaks addon at '${addonPath}'. Install optional dependencies for ${sdkPkgName}.`,
+      );
+    }
+    process.stderr.write(
+      `[compile-bmf] ${sdkPkgName}@${sdkVersion} is unavailable on ${platform}/${arch}; compiling without embedded native addon (will use fail-closed gitleaks fallback).\n`,
+    );
+    const fallbackResult = spawnSync(
+      'bun',
+      ['build', '--compile', cliEntryPath, '--outfile', resolvedOutfile],
+      {
+        cwd: repoRoot,
+        stdio: 'inherit',
+      },
+    );
+    if (fallbackResult.error !== undefined) {
+      throw fallbackResult.error;
+    }
+    if (fallbackResult.status !== 0) {
+      process.exitCode = fallbackResult.status ?? 1;
+    }
+    return;
+  }
+
   const platformVersion = readPackageVersion(platformPkgJson);
   if (sdkVersion !== platformVersion) {
     throw new Error(
@@ -84,14 +111,9 @@ function main(): void {
     );
   }
 
-  const nativeAdapterPath = path.join(repoRoot, 'src', 'adapters', 'betterleaks-native.ts');
-  const cliEntryPath = path.join(repoRoot, 'src', 'cli', 'factory-cli.ts');
-  const runnerEntryPath = path.join(repoRoot, 'src', 'cli', 'effect-cli-runner.ts');
-
   const tmpDir = fsSync.mkdtempSync(path.join(os.tmpdir(), 'bmf-compile-'));
   const registerPath = path.join(tmpDir, 'register-embedded-betterleaks.ts');
   const entryPath = path.join(tmpDir, 'bmf-compiled-entry.ts');
-  const resolvedOutfile = path.resolve(outfile);
 
   try {
     const registerSource = [
