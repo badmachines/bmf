@@ -15,7 +15,7 @@ curl -fsSL https://github.com/badmachines/bmf/releases/latest/download/install.s
 Override version or install directory via environment variables:
 
 ```sh
-BMF_VERSION=v2.37.0 BMF_INSTALL_DIR="$HOME/.local/bin" \
+BMF_VERSION=v2.37.1 BMF_INSTALL_DIR="$HOME/.local/bin" \
   curl -fsSL https://github.com/badmachines/bmf/releases/latest/download/install.sh | sh
 ```
 
@@ -69,16 +69,28 @@ bmf update
 
 | Group | Command | Description |
 | --- | --- | --- |
-| Ship | `bmf review` | Review your current branch or inspect PR findings and status (`status`, `findings`, `submit`) |
+| Ship | `bmf review` | Review your current branch (default) |
+| Ship | `bmf review status` | Check if the current branch has a passing review |
+| Ship | `bmf review findings` | Inspect Factory review findings for a pull request |
+| Ship | `bmf review submit` | Submit a pre-computed review receipt for attestation |
 | Ship | `bmf push` | Review if needed and push only when checks pass |
 | Ship | `bmf watch` | Wait for PR checks/reviews or stream events (`--listen`, `--exec`) |
-| Plan & Memory | `bmf tasks` | List ready tasks, create new tasks, or link dependencies (`list`, `new`, `link`) |
-| Plan & Memory | `bmf memory` | Search memory, ingest local sessions, or reset tenant memory (`search`, `ingest`, `reset`) |
-| Setup & Ops | `bmf auth` | Sign in, sign out, or check your current session (`login`, `logout`, `status`) |
+| Plan & Memory | `bmf tasks` | List ready tasks (default) |
+| Plan & Memory | `bmf tasks list` | List ready, active, blocked, and held tasks |
+| Plan & Memory | `bmf tasks new` | Create a new task with optional dependencies and hold gates |
+| Plan & Memory | `bmf tasks link` | Link parent, blocker, or hold relationships onto an existing task |
+| Plan & Memory | `bmf memory ingest` | Ingest local coding-agent sessions into Factory memory |
+| Plan & Memory | `bmf memory search` | Search stored facts, checkpoints, and session excerpts |
+| Plan & Memory | `bmf memory reset` | Reset tenant memory with dry-run preview and audit logging |
+| Setup & Ops | `bmf auth login` | Sign in to Badmachines Factory |
+| Setup & Ops | `bmf auth logout` | Sign out and remove local credentials |
+| Setup & Ops | `bmf auth status` | Show current signed-in account and server |
 | Setup & Ops | `bmf connect` | Connect Factory to your local coding agents |
 | Setup & Ops | `bmf doctor` | Run full-stack diagnostics across auth, repo, and tools |
-| Setup & Ops | `bmf update` | Auto-detect install method and update safely with SHA-256 verification |
-| Setup & Ops | `bmf platform` | Inspect service health, queues, and running operations (`health`, `queues`, `ops`) |
+| Setup & Ops | `bmf update` | Check for or install a newer version of bmf |
+| Setup & Ops | `bmf platform health` | Check Factory service health |
+| Setup & Ops | `bmf platform queues` | Inspect active task queue work |
+| Setup & Ops | `bmf platform ops` | List running operations or `--watch` a single operation ID |
 
 ## Security
 

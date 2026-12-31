@@ -22,6 +22,7 @@ bmf update --check
 ```sh
 bmf auth login --url https://factory.badmachines.ai
 bmf auth status
+bmf auth logout
 bmf connect
 ```
 
@@ -36,9 +37,10 @@ bmf review
 # Server-side review
 bmf review --mode server
 
-# Check status or inspect findings
+# Check status, inspect findings, or submit a receipt
 bmf review status
 bmf review findings --json
+bmf review submit --receipt <path-or-stdin>
 
 # Review if needed and push only when checks pass
 bmf push
@@ -52,6 +54,9 @@ bmf memory search "<query>" --json
 
 # Ingest local session transcripts (redacted + optionally E2EE Parquet packed)
 bmf memory ingest
+
+# Reset tenant memory (dry-run preview first)
+bmf memory reset --tenant <tenant-id> --dry-run
 ```
 
 ### 5. Work graph tasks
@@ -59,6 +64,8 @@ bmf memory ingest
 ```sh
 bmf tasks --repo owner/repo
 bmf tasks list --repo owner/repo --json
+bmf tasks new --repo owner/repo --title "<title>"
+bmf tasks link <issue> --repo owner/repo --blocked-by <blocker>
 ```
 
 ### 6. Watch events & platform ops

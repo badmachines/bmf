@@ -2,9 +2,9 @@
 /**
  * @fileoverview Declarative `effect/cli` entrypoint for the `bmf` CLI v2.
  *
- * Clean 9-command surface grouped into Ship (`review`, `push`, `watch`),
+ * Clean 10-command surface grouped into Ship (`review`, `push`, `watch`),
  * Plan & Memory (`tasks`, `memory`), and Setup & Ops (`auth`, `connect`,
- * `doctor`, `platform`).
+ * `doctor`, `update`, `platform`).
  */
 
 import fsSync from 'node:fs';
@@ -208,42 +208,161 @@ export interface FactoryCliDeps {
   readonly updateArch?: string;
 }
 
+type BmfGroupHelpName = 'auth' | 'memory' | 'platform';
+
+interface BmfHelpEntry {
+  readonly name: string;
+  readonly description: string;
+}
+
+interface BmfGroupHelpSpec {
+  readonly name: BmfGroupHelpName;
+  readonly description: string;
+  readonly subcommands: readonly BmfHelpEntry[];
+}
+
+const BMF_GROUP_HELP: Readonly<Record<BmfGroupHelpName, BmfGroupHelpSpec>> = {
+  auth: {
+    name: 'auth',
+    description: 'Sign in, sign out, or check your current session',
+    subcommands: [
+      { name: 'login', description: 'Sign in to Badmachines Factory' },
+      { name: 'logout', description: 'Sign out and remove local credentials' },
+      { name: 'status', description: 'Show current signed-in account and server' },
+    ],
+  },
+  memory: {
+    name: 'memory',
+    description: 'Search memory, ingest local sessions, or reset tenant memory',
+    subcommands: [
+      { name: 'ingest', description: 'Ingest local coding-agent sessions into Factory memory' },
+      { name: 'search', description: 'Search stored facts, checkpoints, and session excerpts' },
+      { name: 'reset', description: 'Reset tenant memory with dry-run preview and audit logging' },
+    ],
+  },
+  platform: {
+    name: 'platform',
+    description: 'Inspect service health, queues, and running operations',
+    subcommands: [
+      { name: 'health', description: 'Check Factory service health' },
+      { name: 'queues', description: 'Inspect active task queue work' },
+      { name: 'ops', description: 'List running operations or --watch a single operation ID' },
+    ],
+  },
+};
+
+const BMF_ROOT_HELP_SECTIONS: readonly {
+  readonly title: string;
+  readonly entries: readonly BmfHelpEntry[];
+}[] = [
+  {
+    title: 'Ship',
+    entries: [
+      { name: 'review', description: 'Review your current branch (default)' },
+      { name: 'review status', description: 'Check if the current branch has a passing review' },
+      { name: 'review findings', description: 'Inspect Factory review findings for a pull request' },
+      { name: 'review submit', description: 'Submit a pre-computed review receipt for attestation' },
+      { name: 'push', description: 'Review if needed and push only when checks pass' },
+      { name: 'watch', description: 'Wait for PR checks/reviews or stream events (--listen, --exec)' },
+    ],
+  },
+  {
+    title: 'Plan & Memory',
+    entries: [
+      { name: 'tasks', description: 'List ready tasks (default)' },
+      { name: 'tasks list', description: 'List ready, active, blocked, and held tasks' },
+      { name: 'tasks new', description: 'Create a new task with optional dependencies and hold gates' },
+      { name: 'tasks link', description: 'Link parent, blocker, or hold relationships onto an existing task' },
+      ...BMF_GROUP_HELP.memory.subcommands.map((entry): BmfHelpEntry => ({
+        name: `memory ${entry.name}`,
+        description: entry.description,
+      })),
+    ],
+  },
+  {
+    title: 'Setup & Ops',
+    entries: [
+      ...BMF_GROUP_HELP.auth.subcommands.map((entry): BmfHelpEntry => ({
+        name: `auth ${entry.name}`,
+        description: entry.description,
+      })),
+      { name: 'connect', description: 'Connect Factory to your local coding agents' },
+      { name: 'doctor', description: 'Run full-stack diagnostics across auth, repo, and tools' },
+      { name: 'update', description: 'Check for or install a newer version of bmf' },
+      ...BMF_GROUP_HELP.platform.subcommands.map((entry): BmfHelpEntry => ({
+        name: `platform ${entry.name}`,
+        description: entry.description,
+      })),
+    ],
+  },
+];
+
+const BMF_ROOT_HELP_OPTIONS: readonly BmfHelpEntry[] = [
+  { name: '--help, -h', description: 'Show help for bmf or any subcommand' },
+  { name: '--version', description: 'Show CLI version' },
+  { name: '--completions', description: 'Print shell completion script (bash, zsh, fish, sh)' },
+];
+
+function isBmfGroupHelpName(value: string): value is BmfGroupHelpName {
+  return value === 'auth' || value === 'memory' || value === 'platform';
+}
+
+function formatHelpEntries(entries: readonly BmfHelpEntry[], minWidth = 0): string[] {
+  const width = Math.max(
+    minWidth,
+    ...entries.map((entry): number => entry.name.length + 4),
+  );
+  return entries.map((entry): string => `  ${entry.name.padEnd(width)}${entry.description}`);
+}
+
 /** Renders the grouped plain-English root `--help` screen for `bmf`. */
 export function formatBmfRootHelp(): string {
+  const allEntries = [
+    ...BMF_ROOT_HELP_SECTIONS.flatMap((section): readonly BmfHelpEntry[] => section.entries),
+    ...BMF_ROOT_HELP_OPTIONS,
+  ];
+  const columnWidth = Math.max(...allEntries.map((entry): number => entry.name.length + 4));
+
   return [
     'bmf — Badmachines Factory CLI',
     '',
     'Usage:',
     '  bmf <command> [options]',
     '',
-    'Ship',
-    '  review      Review your current branch or inspect PR findings',
-    '  push        Review if needed and push only when checks pass',
-    '  watch       Wait for PR checks/reviews or stream events (--listen, --exec)',
-    '',
-    'Plan & Memory',
-    '  tasks       List ready tasks, create new tasks, or link dependencies',
-    '  memory      Search memory, ingest local sessions, or reset tenant memory',
-    '',
-    'Setup & Ops',
-    '  auth        Sign in, sign out, or check your current session',
-    '  connect     Connect Factory to your local coding agents',
-    '  doctor      Run full-stack diagnostics across auth, repo, and tools',
-    '  update      Check for or install a newer version of bmf',
-    '  platform    Inspect service health, queues, and running operations',
-    '',
+    ...BMF_ROOT_HELP_SECTIONS.flatMap((section): string[] => [
+      section.title,
+      ...formatHelpEntries(section.entries, columnWidth),
+      '',
+    ]),
     'Options:',
-    '  --help, -h       Show help for bmf or any subcommand',
-    '  --version        Show CLI version',
-    '  --completions    Print shell completion script (bash, zsh, fish, sh)',
+    ...formatHelpEntries(BMF_ROOT_HELP_OPTIONS, columnWidth),
     '',
     'Examples:',
     '  bmf auth login',
+    '  bmf connect',
     '  bmf tasks',
+    '  bmf memory ingest',
+    '  bmf memory search "token refresh"',
     '  bmf review',
     '  bmf push',
     '  bmf watch',
-    '  bmf memory search "token refresh"',
+    '',
+  ].join('\n');
+}
+
+/** Renders clean subcommand help for bare group commands (`auth`, `memory`, `platform`). */
+export function formatBmfGroupHelp(group: BmfGroupHelpName): string {
+  const spec = BMF_GROUP_HELP[group];
+  return [
+    `bmf ${spec.name} — ${spec.description}`,
+    '',
+    'Usage:',
+    `  bmf ${spec.name} <subcommand> [options]`,
+    '',
+    'Subcommands:',
+    ...formatHelpEntries(spec.subcommands),
+    '',
+    `Run 'bmf ${spec.name} <subcommand> --help' for options.`,
     '',
   ].join('\n');
 }
@@ -2736,6 +2855,16 @@ export async function runFactoryCli(
     argv.length === 0 || (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h'));
   if (isRootHelp) {
     writeStdout(formatBmfRootHelp());
+    return 0;
+  }
+
+  const firstArg = argv[0];
+  const isGroupHelp =
+    firstArg !== undefined &&
+    isBmfGroupHelpName(firstArg) &&
+    (argv.length === 1 || (argv.length === 2 && (argv[1] === '--help' || argv[1] === '-h')));
+  if (isGroupHelp) {
+    writeStdout(formatBmfGroupHelp(firstArg));
     return 0;
   }
 
