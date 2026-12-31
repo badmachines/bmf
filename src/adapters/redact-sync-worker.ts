@@ -106,7 +106,7 @@ async function getEngines(): Promise<{ readonly scanner: Scanner; readonly redac
   if (scannerPromise === undefined) {
     scannerPromise = createScanner({
       configToml: initParams.configToml,
-      maxDecodeDepth: 5,
+      maxDecodeDepth: 1,
       maxInputBytes: MAX_ENGINE_INPUT_BYTES,
     });
   }
@@ -114,7 +114,7 @@ async function getEngines(): Promise<{ readonly scanner: Scanner; readonly redac
     redactorPromise = createRedactor({
       configToml: initParams.configToml,
       replacement: '[REDACTED]',
-      maxDecodeDepth: 5,
+      maxDecodeDepth: 1,
       maxInputBytes: MAX_ENGINE_INPUT_BYTES,
     });
   }

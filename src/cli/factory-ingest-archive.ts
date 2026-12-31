@@ -559,6 +559,7 @@ export type UploadParquetArchiveBatchOutcome =
       readonly kind: 'completed';
       readonly status: 'ingested' | 'skipped' | 'processing' | 'failed';
       readonly archivePackId: string;
+      readonly requestState: string;
       readonly objectKey?: string;
       readonly temporalWorkflowId?: string;
       readonly conversationId?: string;
@@ -575,6 +576,114 @@ export type UploadParquetArchiveBatchOutcome =
       readonly itemLastRecordIndexBySessionId: ReadonlyMap<string, number>;
       readonly itemTurnCountBySessionId: ReadonlyMap<string, number>;
     };
+
+/** Parsed receipt returned by `pollParquetArchivePackFinalization`. */
+export interface ArchivePackFinalizeReceipt {
+  readonly status: 'ingested' | 'skipped' | 'processing' | 'failed';
+  readonly archivePackId: string;
+  readonly objectKey?: string;
+  readonly temporalWorkflowId?: string;
+  readonly conversationId?: string;
+  readonly turnsIngested?: number;
+  readonly factsWritten?: number;
+  readonly edgesWritten?: number;
+  readonly chunksPendingEmbedding?: number;
+  readonly embeddingsDeferred?: boolean;
+  readonly embedError?: string;
+  readonly redacted?: boolean;
+  readonly skippedReason?: string;
+  readonly error?: string;
+}
+
+function toArchivePackFinalizeReceipt(
+  receipt: z.infer<typeof archivePackFinalizeResponseSchema>,
+  fallbackPackId: string,
+): ArchivePackFinalizeReceipt {
+  return {
+    status: receipt.status,
+    archivePackId: receipt.archivePackId ?? fallbackPackId,
+    ...(receipt.objectKey === undefined ? {} : { objectKey: receipt.objectKey }),
+    ...(receipt.temporalWorkflowId === undefined
+      ? {}
+      : { temporalWorkflowId: receipt.temporalWorkflowId }),
+    ...(receipt.conversationId === undefined ? {} : { conversationId: receipt.conversationId }),
+    ...(receipt.turnsIngested === undefined ? {} : { turnsIngested: receipt.turnsIngested }),
+    ...(receipt.factsWritten === undefined ? {} : { factsWritten: receipt.factsWritten }),
+    ...(receipt.edgesWritten === undefined ? {} : { edgesWritten: receipt.edgesWritten }),
+    ...(receipt.chunksPendingEmbedding === undefined
+      ? {}
+      : { chunksPendingEmbedding: receipt.chunksPendingEmbedding }),
+    ...(receipt.embeddingsDeferred === undefined
+      ? {}
+      : { embeddingsDeferred: receipt.embeddingsDeferred }),
+    ...(receipt.embedError === undefined ? {} : { embedError: receipt.embedError }),
+    ...(receipt.redacted === undefined ? {} : { redacted: receipt.redacted }),
+    ...(receipt.skippedReason === undefined ? {} : { skippedReason: receipt.skippedReason }),
+    ...(receipt.error === undefined ? {} : { error: receipt.error }),
+  };
+}
+
+/**
+ * Polls `archive_pack_finalize` with bounded backoff until the pack reaches a terminal state
+ * (`ingested`, `skipped`, `failed`) or `pollTimeoutMs` expires.
+ */
+export async function pollParquetArchivePackFinalization(params: {
+  readonly mcpClient: Client;
+  readonly repo?: string;
+  readonly requestState: string;
+  readonly fallbackPackId: string;
+  readonly sleepMs: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly nowMs: () => number;
+  readonly pollTimeoutMs?: number;
+  readonly pollIntervalMs?: number;
+  readonly waitBeforeFirstPoll?: boolean;
+  readonly signal?: AbortSignal;
+}): Promise<ArchivePackFinalizeReceipt> {
+  const deadlineMs = params.nowMs() + (params.pollTimeoutMs ?? DEFAULT_POLL_TIMEOUT_MS);
+  let delayMs = params.pollIntervalMs ?? INITIAL_POLL_DELAY_MS;
+  let shouldWaitFirst = params.waitBeforeFirstPoll ?? false;
+
+  while (true) {
+    if (shouldWaitFirst) {
+      const remainingMs = deadlineMs - params.nowMs();
+      if (remainingMs <= 0) {
+        return {
+          status: 'processing',
+          archivePackId: params.fallbackPackId,
+        };
+      }
+      await params.sleepMs(Math.min(delayMs, remainingMs), params.signal);
+      if (params.pollIntervalMs === undefined) {
+        delayMs = Math.min(MAX_POLL_DELAY_MS, Math.round(delayMs * 1.5));
+      }
+    }
+    shouldWaitFirst = true;
+
+    const finRaw = await params.mcpClient.callTool({
+      name: 'memory',
+      arguments: {
+        action: 'archive_pack_finalize',
+        ...(params.repo === undefined ? {} : { repo: params.repo }),
+        requestState: params.requestState,
+      },
+    });
+    const finParsed = archivePackFinalizeResponseSchema.safeParse(extractMcpToolStructured(finRaw));
+    if (!finParsed.success) {
+      throw new PermanentFactoryError(
+        `Unexpected archive_pack_finalize response: ${finParsed.error.issues.map((i) => i.message).join('; ')}`,
+      );
+    }
+    const receipt = finParsed.data;
+    if (receipt.status !== 'processing') {
+      return toArchivePackFinalizeReceipt(receipt, params.fallbackPackId);
+    }
+
+    const remainingMs = deadlineMs - params.nowMs();
+    if (remainingMs <= 0) {
+      return toArchivePackFinalizeReceipt(receipt, params.fallbackPackId);
+    }
+  }
+}
 
 const mcpContentBlockSchema = z.object({
   type: z.string().optional(),
@@ -634,7 +743,8 @@ function extractMcpToolStructured(callResult: unknown): JsonObject {
  * 1. `archive_pack_init` (detects `archive_unconfigured` cleanly with zero thrown fallback).
  * 2. `archive_blobs_check` + direct presigned R2 `PUT`s for missing CAS blobs (`>= 64 KiB`).
  * 3. Direct presigned R2 `PUT` of the Zstd Parquet pack (zero WorkOS Bearer token sent to R2).
- * 4. `archive_pack_finalize` + bounded polling until terminal (unless `noWait`).
+ * 4. `archive_pack_finalize` once to durably commit (returns immediately when `wait` is `false`,
+ *    or polls with bounded backoff until terminal when `wait` is `true`).
  */
 export async function uploadParquetArchiveBatch(params: {
   readonly mcpClient: Client;
@@ -642,7 +752,7 @@ export async function uploadParquetArchiveBatch(params: {
   readonly tenantId: string;
   readonly repo?: string;
   readonly items: readonly RedactedTranscriptForParquet[];
-  readonly noWait: boolean;
+  readonly wait: boolean;
   readonly fetchFn: FetchLike;
   readonly sleepMs: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly nowMs: () => number;
@@ -850,77 +960,73 @@ export async function uploadParquetArchiveBatch(params: {
     ...(params.signal === undefined ? {} : { signal: params.signal }),
   });
 
-  // 3. Finalize & poll until terminal (unless --no-wait).
-  const deadlineMs = params.nowMs() + (params.pollTimeoutMs ?? DEFAULT_POLL_TIMEOUT_MS);
-  let delayMs = params.pollIntervalMs ?? INITIAL_POLL_DELAY_MS;
-  let firstCall = true;
-
-  while (true) {
-    const finRaw = await params.mcpClient.callTool({
-      name: 'memory',
-      arguments: {
-        action: 'archive_pack_finalize',
-        ...(params.repo === undefined ? {} : { repo: params.repo }),
-        requestState: initData.requestState,
-        ...(firstCall && uploadedBlobsMetadata.length > 0
-          ? { uploadedBlobs: uploadedBlobsMetadata }
-          : {}),
-      },
-    });
-    firstCall = false;
-    const finParsed = archivePackFinalizeResponseSchema.safeParse(extractMcpToolStructured(finRaw));
-    if (!finParsed.success) {
-      throw new PermanentFactoryError(
-        `Unexpected archive_pack_finalize response: ${finParsed.error.issues.map((i) => i.message).join('; ')}`,
-      );
-    }
-    const receipt = finParsed.data;
-    if (receipt.status !== 'processing' || params.noWait) {
-      return {
-        kind: 'completed',
-        status: receipt.status,
-        archivePackId: receipt.archivePackId ?? initData.packId,
-        ...(receipt.objectKey === undefined ? {} : { objectKey: receipt.objectKey }),
-        ...(receipt.temporalWorkflowId === undefined
-          ? {}
-          : { temporalWorkflowId: receipt.temporalWorkflowId }),
-        ...(receipt.conversationId === undefined ? {} : { conversationId: receipt.conversationId }),
-        ...(receipt.turnsIngested === undefined ? {} : { turnsIngested: receipt.turnsIngested }),
-        ...(receipt.factsWritten === undefined ? {} : { factsWritten: receipt.factsWritten }),
-        ...(receipt.edgesWritten === undefined ? {} : { edgesWritten: receipt.edgesWritten }),
-        ...(receipt.chunksPendingEmbedding === undefined
-          ? {}
-          : { chunksPendingEmbedding: receipt.chunksPendingEmbedding }),
-        ...(receipt.embeddingsDeferred === undefined
-          ? {}
-          : { embeddingsDeferred: receipt.embeddingsDeferred }),
-        ...(receipt.embedError === undefined ? {} : { embedError: receipt.embedError }),
-        ...(receipt.redacted === undefined ? {} : { redacted: receipt.redacted }),
-        ...(receipt.skippedReason === undefined ? {} : { skippedReason: receipt.skippedReason }),
-        ...(receipt.error === undefined ? {} : { error: receipt.error }),
-        uploadedBlobCount: uploadedBlobsMetadata.length,
-        itemLastRecordIndexBySessionId: built.itemLastRecordIndexBySessionId,
-        itemTurnCountBySessionId: built.itemTurnCountBySessionId,
-      };
-    }
-
-    const remainingMs = deadlineMs - params.nowMs();
-    if (remainingMs <= 0) {
-      return {
-        kind: 'completed',
-        status: 'processing',
-        archivePackId: receipt.archivePackId ?? initData.packId,
-        ...(receipt.temporalWorkflowId === undefined
-          ? {}
-          : { temporalWorkflowId: receipt.temporalWorkflowId }),
-        uploadedBlobCount: uploadedBlobsMetadata.length,
-        itemLastRecordIndexBySessionId: built.itemLastRecordIndexBySessionId,
-        itemTurnCountBySessionId: built.itemTurnCountBySessionId,
-      };
-    }
-    await params.sleepMs(Math.min(delayMs, remainingMs), params.signal);
-    if (params.pollIntervalMs === undefined) {
-      delayMs = Math.min(MAX_POLL_DELAY_MS, Math.round(delayMs * 1.5));
-    }
+  // 3. Finalize once to durably commit pack in R2 + Postgres + start Temporal.
+  //    Return immediately on `status: 'processing'` unless `wait: true` was explicitly requested.
+  const finRaw = await params.mcpClient.callTool({
+    name: 'memory',
+    arguments: {
+      action: 'archive_pack_finalize',
+      ...(params.repo === undefined ? {} : { repo: params.repo }),
+      requestState: initData.requestState,
+      ...(uploadedBlobsMetadata.length > 0 ? { uploadedBlobs: uploadedBlobsMetadata } : {}),
+    },
+  });
+  const finParsed = archivePackFinalizeResponseSchema.safeParse(extractMcpToolStructured(finRaw));
+  if (!finParsed.success) {
+    throw new PermanentFactoryError(
+      `Unexpected archive_pack_finalize response: ${finParsed.error.issues.map((i) => i.message).join('; ')}`,
+    );
   }
+  const initialReceipt = toArchivePackFinalizeReceipt(finParsed.data, initData.packId);
+  const finalReceipt =
+    initialReceipt.status === 'processing' && params.wait
+      ? await pollParquetArchivePackFinalization({
+          mcpClient: params.mcpClient,
+          ...(params.repo === undefined ? {} : { repo: params.repo }),
+          requestState: initData.requestState,
+          fallbackPackId: initialReceipt.archivePackId,
+          sleepMs: params.sleepMs,
+          nowMs: params.nowMs,
+          ...(params.pollTimeoutMs === undefined ? {} : { pollTimeoutMs: params.pollTimeoutMs }),
+          ...(params.pollIntervalMs === undefined
+            ? {}
+            : { pollIntervalMs: params.pollIntervalMs }),
+          waitBeforeFirstPoll: true,
+          ...(params.signal === undefined ? {} : { signal: params.signal }),
+        })
+      : initialReceipt;
+
+  return {
+    kind: 'completed',
+    status: finalReceipt.status,
+    archivePackId: finalReceipt.archivePackId,
+    requestState: initData.requestState,
+    ...(finalReceipt.objectKey === undefined ? {} : { objectKey: finalReceipt.objectKey }),
+    ...(finalReceipt.temporalWorkflowId === undefined
+      ? {}
+      : { temporalWorkflowId: finalReceipt.temporalWorkflowId }),
+    ...(finalReceipt.conversationId === undefined
+      ? {}
+      : { conversationId: finalReceipt.conversationId }),
+    ...(finalReceipt.turnsIngested === undefined
+      ? {}
+      : { turnsIngested: finalReceipt.turnsIngested }),
+    ...(finalReceipt.factsWritten === undefined ? {} : { factsWritten: finalReceipt.factsWritten }),
+    ...(finalReceipt.edgesWritten === undefined ? {} : { edgesWritten: finalReceipt.edgesWritten }),
+    ...(finalReceipt.chunksPendingEmbedding === undefined
+      ? {}
+      : { chunksPendingEmbedding: finalReceipt.chunksPendingEmbedding }),
+    ...(finalReceipt.embeddingsDeferred === undefined
+      ? {}
+      : { embeddingsDeferred: finalReceipt.embeddingsDeferred }),
+    ...(finalReceipt.embedError === undefined ? {} : { embedError: finalReceipt.embedError }),
+    ...(finalReceipt.redacted === undefined ? {} : { redacted: finalReceipt.redacted }),
+    ...(finalReceipt.skippedReason === undefined
+      ? {}
+      : { skippedReason: finalReceipt.skippedReason }),
+    ...(finalReceipt.error === undefined ? {} : { error: finalReceipt.error }),
+    uploadedBlobCount: uploadedBlobsMetadata.length,
+    itemLastRecordIndexBySessionId: built.itemLastRecordIndexBySessionId,
+    itemTurnCountBySessionId: built.itemTurnCountBySessionId,
+  };
 }

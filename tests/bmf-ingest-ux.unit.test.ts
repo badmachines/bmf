@@ -210,7 +210,7 @@ describe('bmf ingest deferred embedding UX', () => {
         tenantId: 'tenant_1',
         repo: 'badmachines/factory',
         items: [makeTranscriptItem('session_a', 'badmachines/factory')],
-        noWait: false,
+        wait: true,
         fetchFn: okPutFetch,
         sleepMs: async (): Promise<void> => undefined,
         nowMs: (): number => 1_700_000_000_000,

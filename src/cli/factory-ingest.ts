@@ -63,6 +63,7 @@ import {
 import {
   DEFAULT_PRESIGNED_PUT_TIMEOUT_MS,
   partitionParquetCandidatesByRawBytes,
+  pollParquetArchivePackFinalization,
   uploadParquetArchiveBatch,
   validateDirectArchiveUploadUrl,
   type RedactedTranscriptForParquet,
@@ -72,6 +73,7 @@ import {
 export const MAX_INGEST_FILE_BYTES = DEFAULT_MAX_SIGNED_UPLOAD_BYTES;
 export const DEFAULT_INGEST_CONCURRENCY = Math.min(12, Math.max(4, os.availableParallelism()));
 export const DEFAULT_INGEST_BATCH_SIZE = 64;
+const DEFAULT_MAX_PACK_POLL_CONCURRENCY = 8;
 /** Maximum raw on-disk byte budget staged into memory per ingest batch before packing. */
 export const DEFAULT_MAX_STAGING_BATCH_RAW_BYTES = 64 * 1024 * 1024;
 const HEAD_SCAN_BYTES = 64 * 1024;
@@ -172,7 +174,7 @@ const ingestLedgerEntrySchema = z.object({
   mtimeMs: z.number().finite().nonnegative().optional(),
   lastRecordIndex: z.number().int().nonnegative().optional(),
   archivePackId: z.string().min(1).optional(),
-  status: z.enum(['ingested', 'skipped']),
+  status: z.enum(['ingested', 'skipped', 'processing']),
   temporalWorkflowId: z.string().min(1).optional(),
   conversationId: z.string().min(1).optional(),
   updatedAt: z.string().datetime(),
@@ -389,7 +391,7 @@ export interface FactoryIngestOptions extends FactoryAuthOptions {
   readonly force?: boolean;
   readonly concurrency?: number;
   readonly batchSize?: number;
-  readonly noWait?: boolean;
+  readonly wait?: boolean;
   readonly archiveMode?: 'parquet' | 'jwe_legacy';
   readonly cwd?: string;
   readonly accessTokenOverride?: string;
@@ -1095,9 +1097,6 @@ export async function discoverAllLocalTranscripts(options: {
 
   const byPath = new Map<string, DiscoveredTranscriptFile>();
 
-  // 1. Scan supported text providers with `huihua` (claude, codex, cursor, opencode) to
-  //    harvest workspace path, git repository remote, commit SHA, and native session IDs.
-  //    Antigravity is walked directly below to avoid scanning hundreds of binary `.pb` files.
   const huihuaProvidersToScan: string[] = [];
   if (options.harnessFilter === undefined || options.harnessFilter === 'claude-code') {
     huihuaProvidersToScan.push('claude');
@@ -1112,7 +1111,12 @@ export async function discoverAllLocalTranscripts(options: {
     huihuaProvidersToScan.push('opencode');
   }
 
-  if (huihuaProvidersToScan.length > 0) {
+  // Run `huihua` header scan and all recursive harness directory walks concurrently,
+  // then merge deterministically with `huihua` metadata taking priority.
+  const huihuaScanPromise = (async (): Promise<readonly DiscoveredTranscriptFile[]> => {
+    if (huihuaProvidersToScan.length === 0) {
+      return [];
+    }
     const registry = createSessionRegistry([
       claudeProvider,
       codexProvider,
@@ -1124,36 +1128,55 @@ export async function discoverAllLocalTranscripts(options: {
       providers: huihuaProvidersToScan,
       headerBytes: 16_384,
     });
+    const items: DiscoveredTranscriptFile[] = [];
     for (const ref of scanResult.refs) {
       const item = refToDiscoveredTranscript(ref, includeSubagents);
-      if (item !== null && !byPath.has(item.filePath)) {
+      if (item !== null) {
+        items.push(item);
+      }
+    }
+    return items;
+  })();
+
+  const dirWalksPromise = (async (): Promise<readonly (readonly DiscoveredTranscriptFile[])[]> => {
+    const harnessDirs = await discoverDefaultHarnessDirectories(homeDir, platform);
+    const matchingDirs = harnessDirs.filter(
+      (entry): boolean =>
+        options.harnessFilter === undefined || entry.harness === options.harnessFilter,
+    );
+    return Promise.all(
+      matchingDirs.map(async (entry): Promise<readonly DiscoveredTranscriptFile[]> => {
+        const walked: DiscoveredTranscriptFile[] = [];
+        await walkDirectoryUnlimited(entry.dirPath, (foundPath): void => {
+          const resolved = path.resolve(foundPath);
+          if (!isSupportedTextTranscriptFile(entry.harness, resolved, includeSubagents)) {
+            return;
+          }
+          walked.push({
+            filePath: resolved,
+            harness: entry.harness,
+            sessionId: buildDeterministicSessionId(entry.harness, resolved),
+            mimeType: inferMimeType(resolved),
+          });
+        });
+        return walked;
+      }),
+    );
+  })();
+
+  const [huihuaItems, walkedByDir] = await Promise.all([huihuaScanPromise, dirWalksPromise]);
+
+  for (const item of huihuaItems) {
+    if (!byPath.has(item.filePath)) {
+      byPath.set(item.filePath, item);
+    }
+  }
+  for (const walkedItems of walkedByDir) {
+    for (const item of walkedItems) {
+      if (!byPath.has(item.filePath)) {
         byPath.set(item.filePath, item);
       }
     }
-  }
-
-  // 2. Walk every discovered harness directory with ZERO 500-file cap so Antigravity,
-  //    Gemini CLI, Cursor agent-transcripts, OpenCode, Claude Code, and Codex are 100% covered.
-  const harnessDirs = await discoverDefaultHarnessDirectories(homeDir, platform);
-  for (const entry of harnessDirs) {
-    if (options.harnessFilter !== undefined && entry.harness !== options.harnessFilter) {
-      continue;
-    }
-    await walkDirectoryUnlimited(entry.dirPath, (foundPath): void => {
-      const resolved = path.resolve(foundPath);
-      if (byPath.has(resolved)) {
-        return;
-      }
-      if (!isSupportedTextTranscriptFile(entry.harness, resolved, includeSubagents)) {
-        return;
-      }
-      byPath.set(resolved, {
-        filePath: resolved,
-        harness: entry.harness,
-        sessionId: buildDeterministicSessionId(entry.harness, resolved),
-        mimeType: inferMimeType(resolved),
-      });
-    });
   }
 
   return [...byPath.values()].toSorted((a, b): number =>
@@ -1877,7 +1900,7 @@ async function putEncryptedTranscript(params: {
   readonly encryptionKey: z.infer<typeof uploadEncryptionPublicJwkSchema>;
   readonly uploadId: string;
   readonly requestState: string;
-  readonly noWait: boolean;
+  readonly wait: boolean;
   readonly fetchFn: FetchLike;
   readonly sleepMs: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly signal?: AbortSignal;
@@ -1992,7 +2015,7 @@ async function putEncryptedTranscript(params: {
     await putResponse.body?.cancel();
   }
 
-  if (params.noWait) {
+  if (!params.wait) {
     return {
       kind: 'done',
       result: {
@@ -2073,7 +2096,7 @@ export async function runFactoryIngest(
   const sleepMs = options.sleepMs ?? defaultSleepMs;
   const dryRun = options.dryRun ?? false;
   const force = options.force ?? false;
-  const noWait = options.noWait ?? false;
+  const wait = options.wait ?? false;
   const isAborted = (): boolean => options.signal?.aborted === true;
   const includeOrgRepos = options.includeOrgRepos ?? false;
   const includeHomeSessions = options.includeHomeSessions ?? false;
@@ -2649,12 +2672,16 @@ export async function runFactoryIngest(
       await ledgerSaveChain;
     };
 
-    const persistTerminalLedgerEntry = async (
+    const persistSyncedLedgerEntry = async (
       outcome: IngestFileItemResult,
       ledgerRepoKey: string,
     ): Promise<void> => {
+      const isPersistable =
+        outcome.status === 'ingested' ||
+        outcome.status === 'skipped' ||
+        (outcome.status === 'processing' && outcome.archivePackId !== undefined);
       if (
-        (outcome.status !== 'ingested' && outcome.status !== 'skipped') ||
+        !isPersistable ||
         outcome.sha256 === undefined ||
         outcome.sizeBytes === undefined
       ) {
@@ -2682,6 +2709,34 @@ export async function runFactoryIngest(
       };
       await enqueueLedgerSave();
     };
+
+    const removeLedgerEntriesForSessions = async (sessionIds: readonly string[]): Promise<void> => {
+      let changed = false;
+      for (const sessionId of sessionIds) {
+        if (sessionId in ledger.entries) {
+          delete ledger.entries[sessionId];
+          changed = true;
+        }
+      }
+      if (changed) {
+        await enqueueLedgerSave();
+      }
+    };
+
+    interface PendingParquetPackPoll {
+      readonly mcpClient: Client;
+      readonly tenantId: string;
+      readonly uploadRepo?: string;
+      readonly requestState: string;
+      readonly archivePackId: string;
+      readonly items: readonly {
+        readonly resultIndex: number;
+        readonly baseOutcome: IngestFileItemResult;
+        readonly ledgerRepoKey: string;
+        readonly isFirstInPack: boolean;
+      }[];
+    }
+    const pendingParquetPackPolls: PendingParquetPackPoll[] = [];
 
     const persistLedgerCursorUpgrade = async (
       sessionId: string,
@@ -3031,7 +3086,7 @@ export async function runFactoryIngest(
                       tenantId: groupTenantId,
                       ...(uploadRepo === undefined ? {} : { repo: uploadRepo }),
                       items: subBatch,
-                      noWait,
+                      wait: false,
                       fetchFn,
                       sleepMs,
                       nowMs,
@@ -3045,6 +3100,14 @@ export async function runFactoryIngest(
                     });
 
                     if (parquetOutcome.kind === 'completed') {
+                      const willPollLater = wait && parquetOutcome.status === 'processing';
+                      const pollItems: {
+                        readonly resultIndex: number;
+                        readonly baseOutcome: IngestFileItemResult;
+                        readonly ledgerRepoKey: string;
+                        readonly isFirstInPack: boolean;
+                      }[] = [];
+
                       for (let idx = 0; idx < subBatch.length; idx += 1) {
                         const candidate = subBatch[idx];
                         if (candidate === undefined) {
@@ -3103,9 +3166,29 @@ export async function runFactoryIngest(
                             ? {}
                             : { redacted: parquetOutcome.redacted }),
                         };
-                        await persistTerminalLedgerEntry(itemOutcome, ledgerRepoKey);
+                        await persistSyncedLedgerEntry(itemOutcome, ledgerRepoKey);
+                        const resultIndex = processedResults.length;
                         processedResults.push(itemOutcome);
-                        emitDone(itemOutcome);
+                        if (willPollLater) {
+                          pollItems.push({
+                            resultIndex,
+                            baseOutcome: itemOutcome,
+                            ledgerRepoKey,
+                            isFirstInPack: idx === 0,
+                          });
+                        } else {
+                          emitDone(itemOutcome);
+                        }
+                      }
+                      if (willPollLater && pollItems.length > 0) {
+                        pendingParquetPackPolls.push({
+                          mcpClient: activeMcpClient,
+                          tenantId: groupTenantId,
+                          ...(uploadRepo === undefined ? {} : { uploadRepo }),
+                          requestState: parquetOutcome.requestState,
+                          archivePackId: parquetOutcome.archivePackId,
+                          items: pollItems,
+                        });
                       }
                       continue;
                     }
@@ -3331,13 +3414,13 @@ export async function runFactoryIngest(
                       encryptionKey,
                       uploadId: ticket.uploadId,
                       requestState: ticket.requestState,
-                      noWait,
+                      wait,
                       fetchFn,
                       sleepMs,
                       ...(options.signal === undefined ? {} : { signal: options.signal }),
                     });
                     if (putOutcome.kind === 'done') {
-                      await persistTerminalLedgerEntry(putOutcome.result, repo);
+                      await persistSyncedLedgerEntry(putOutcome.result, repo);
                       processedResults.push(putOutcome.result);
                       emitDone(putOutcome.result);
                     } else {
@@ -3399,7 +3482,7 @@ export async function runFactoryIngest(
                       nextPending.push(entry);
                     } else {
                       const terminal = buildItemResultFromFinalize(entry.prepared, statusItem);
-                      await persistTerminalLedgerEntry(terminal, repo);
+                      await persistSyncedLedgerEntry(terminal, repo);
                       processedResults.push(terminal);
                       emitDone(terminal);
                     }
@@ -3440,6 +3523,106 @@ export async function runFactoryIngest(
               );
             }
           }
+        }
+
+        // When `--wait` was passed, poll all still-processing Parquet packs in parallel at the end
+        // (bounded concurrency 8) so chunk uploads never block on Temporal indexing.
+        if (wait && pendingParquetPackPolls.length > 0 && !isAborted()) {
+          let settledPacks = 0;
+          emitStatus(
+            `Waiting for ${pendingParquetPackPolls.length} ${pendingParquetPackPolls.length === 1 ? 'pack' : 'packs'} to finish indexing`,
+          );
+          await runWithBoundedConcurrency(
+            pendingParquetPackPolls,
+            Math.min(DEFAULT_MAX_PACK_POLL_CONCURRENCY, pendingParquetPackPolls.length),
+            async (pendingPack): Promise<void> => {
+              if (isAborted()) {
+                return;
+              }
+              try {
+                const receipt = await pollParquetArchivePackFinalization({
+                  mcpClient: pendingPack.mcpClient,
+                  ...(pendingPack.uploadRepo === undefined ? {} : { repo: pendingPack.uploadRepo }),
+                  requestState: pendingPack.requestState,
+                  fallbackPackId: pendingPack.archivePackId,
+                  sleepMs,
+                  nowMs,
+                  ...(options.pollTimeoutMs === undefined
+                    ? {}
+                    : { pollTimeoutMs: options.pollTimeoutMs }),
+                  ...(options.pollIntervalMs === undefined
+                    ? {}
+                    : { pollIntervalMs: options.pollIntervalMs }),
+                  waitBeforeFirstPoll: true,
+                  ...(options.signal === undefined ? {} : { signal: options.signal }),
+                });
+
+                const failedSessionIds: string[] = [];
+                for (const item of pendingPack.items) {
+                  const updated: IngestFileItemResult = {
+                    ...item.baseOutcome,
+                    archivePackId: receipt.archivePackId,
+                    status: receipt.status,
+                    ...(receipt.skippedReason === undefined
+                      ? {}
+                      : { reason: receipt.skippedReason }),
+                    ...(receipt.error === undefined ? {} : { error: receipt.error }),
+                    ...(receipt.temporalWorkflowId === undefined
+                      ? {}
+                      : { temporalWorkflowId: receipt.temporalWorkflowId }),
+                    ...(item.isFirstInPack && receipt.conversationId !== undefined
+                      ? { conversationId: receipt.conversationId }
+                      : {}),
+                    ...(item.isFirstInPack && receipt.factsWritten !== undefined
+                      ? { factsWritten: receipt.factsWritten }
+                      : {}),
+                    ...(item.isFirstInPack && receipt.edgesWritten !== undefined
+                      ? { edgesWritten: receipt.edgesWritten }
+                      : {}),
+                    ...(item.isFirstInPack && receipt.chunksPendingEmbedding !== undefined
+                      ? { chunksPendingEmbedding: receipt.chunksPendingEmbedding }
+                      : {}),
+                    ...(receipt.embeddingsDeferred === undefined
+                      ? {}
+                      : { embeddingsDeferred: receipt.embeddingsDeferred }),
+                    ...(receipt.embedError === undefined
+                      ? {}
+                      : { embedError: receipt.embedError }),
+                    ...(receipt.redacted === undefined ? {} : { redacted: receipt.redacted }),
+                  };
+                  processedResults[item.resultIndex] = updated;
+                  if (updated.status === 'failed') {
+                    failedSessionIds.push(updated.sessionId);
+                  } else {
+                    await persistSyncedLedgerEntry(updated, item.ledgerRepoKey);
+                  }
+                  emitDone(updated);
+                }
+                if (failedSessionIds.length > 0) {
+                  await removeLedgerEntriesForSessions(failedSessionIds);
+                }
+              } catch (err) {
+                if (isAborted()) {
+                  return;
+                }
+                const message = err instanceof Error ? err.message : String(err);
+                for (const item of pendingPack.items) {
+                  const failedOutcome: IngestFileItemResult = {
+                    ...item.baseOutcome,
+                    status: 'failed',
+                    error: message,
+                  };
+                  processedResults[item.resultIndex] = failedOutcome;
+                  emitDone(failedOutcome);
+                }
+              }
+              settledPacks += 1;
+              emitStatus(
+                `Indexed ${settledPacks}/${pendingParquetPackPolls.length} ${pendingParquetPackPolls.length === 1 ? 'pack' : 'packs'}`,
+                pendingPack.uploadRepo === undefined ? undefined : { repo: pendingPack.uploadRepo },
+              );
+            },
+          );
         }
       }
     } finally {
@@ -3555,10 +3738,33 @@ export function formatDeferredEmbeddingsSummary(totals: {
   return `${totals.chunksPendingEmbedding.toLocaleString('en-US')} ${chunkLabel}${packSuffix} queued for backfill`;
 }
 
+/** Formats queued background-indexing summary when packs are still `processing`. */
+export function formatQueuedBackgroundSummary(report: {
+  readonly counts: { readonly processing: number };
+  readonly items: readonly Pick<IngestFileItemResult, 'status' | 'archivePackId'>[];
+}): string | undefined {
+  if (report.counts.processing <= 0) {
+    return undefined;
+  }
+  const packIds = new Set<string>();
+  for (const item of report.items) {
+    if (item.status === 'processing' && item.archivePackId !== undefined) {
+      packIds.add(item.archivePackId);
+    }
+  }
+  const transcriptLabel = report.counts.processing === 1 ? 'transcript' : 'transcripts';
+  const packSuffix =
+    packIds.size > 0
+      ? ` across ${packIds.size} ${packIds.size === 1 ? 'pack' : 'packs'}`
+      : '';
+  return `Queued ${report.counts.processing} ${transcriptLabel}${packSuffix} · server indexing in background`;
+}
+
 /** Formats `FactoryIngestReport` as a crisp human-readable terminal summary table. */
 export function formatFactoryIngestReportHuman(report: FactoryIngestReport): string {
   const modeLabel = report.dryRun ? 'Dry run' : 'Ingest complete';
   const targetSuffix = report.serverUrl === undefined ? '' : ` (${report.serverUrl})`;
+  const queuedSummary = report.dryRun ? undefined : formatQueuedBackgroundSummary(report);
   const lines: string[] = [
     `${modeLabel}${targetSuffix} — discovered ${report.discovered} local transcript(s):`,
     ...(report.dryRun
@@ -3571,6 +3777,10 @@ export function formatFactoryIngestReportHuman(report: FactoryIngestReport): str
     `  Skipped:      ${report.counts.skipped}`,
     `  Failed:       ${report.counts.failed}`,
   ];
+
+  if (queuedSummary !== undefined) {
+    lines.push(`  Status:       ${queuedSummary}`);
+  }
 
   if (!report.dryRun) {
     lines.push(

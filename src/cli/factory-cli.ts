@@ -1978,8 +1978,8 @@ export function createFactoryCliCommand(deps: FactoryCliDeps = {}): CliCommand<'
           `Maximum concurrent uploads (1-16, default: ${DEFAULT_INGEST_CONCURRENCY})`,
         ),
       ),
-      noWait: strictBoolFlag('no-wait').pipe(
-        Flag.withDescription('Return immediately once server ingestion starts'),
+      wait: strictBoolFlag('wait').pipe(
+        Flag.withDescription('Wait for server-side indexing to finish instead of returning once packs are durably queued'),
       ),
       archiveMode: Flag.optional(
         Flag.Literals('archive-mode', ['parquet', 'jwe_legacy']).pipe(
@@ -2039,7 +2039,7 @@ export function createFactoryCliCommand(deps: FactoryCliDeps = {}): CliCommand<'
           dryRun: config.dryRun,
           force: config.force,
           concurrency: config.concurrency,
-          noWait: config.noWait,
+          wait: config.wait,
           signal: abortController.signal,
           ...(archiveMode === undefined ? {} : { archiveMode }),
           ...(deps.cwd === undefined ? {} : { cwd: deps.cwd }),

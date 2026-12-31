@@ -39,6 +39,7 @@ import type { BmfMemorySearchReport } from './memory-search-cli.js';
 import type { BmfUpdateReport } from './factory-update.js';
 import {
   formatDeferredEmbeddingsSummary,
+  formatQueuedBackgroundSummary,
   type FactoryIngestPreview,
   type FactoryIngestReport,
 } from './factory-ingest.js';
@@ -750,7 +751,14 @@ export function renderIngestSummary(ui: BmfUi, report: FactoryIngestReport): voi
           : `Ready to upload ${report.counts.dryRun} transcript(s) — run ${colors.cyan('bmf memory ingest')} to proceed`,
       );
     } else {
-      ui.outro(colors.green(`Done — ${report.counts.ingested} ingested, ${report.counts.processing} processing`));
+      const queuedSummary = formatQueuedBackgroundSummary(report);
+      if (queuedSummary !== undefined && report.counts.ingested === 0) {
+        ui.outro(colors.green(queuedSummary));
+      } else if (queuedSummary !== undefined) {
+        ui.outro(colors.green(`Done — ${report.counts.ingested} ingested · ${queuedSummary}`));
+      } else {
+        ui.outro(colors.green(`Done — ${report.counts.ingested} ingested`));
+      }
     }
   } else {
     ui.cancel(colors.red(`Completed with ${report.counts.failed} failure(s)`));

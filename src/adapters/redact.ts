@@ -50,7 +50,8 @@ export interface StripBase64ImagesResult {
 const execFileAsync = promisify(execFile);
 
 const MAX_ENGINE_INPUT_BYTES = 64 * 1024 * 1024;
-const REDACT_STREAM_BATCH_BYTES = 4 * 1024 * 1024;
+const REDACT_STREAM_BATCH_BYTES = 1 * 1024 * 1024;
+const MAX_REDACT_STREAM_CONCURRENCY = 8;
 const SYNC_WORKER_TIMEOUT_MS = 30_000;
 const GITLEAKS_TIMEOUT_MS = 60_000;
 const GITLEAKS_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
@@ -477,7 +478,7 @@ async function getAsyncBetterleaksEngines(): Promise<{
   if (asyncEnginesPromise === undefined) {
     asyncEnginesPromise = loadBetterleaksNativeEngines(configToml, {
       maxInputBytes: MAX_ENGINE_INPUT_BYTES,
-      maxDecodeDepth: 5,
+      maxDecodeDepth: 1,
       workers: Math.min(8, Math.max(2, os.availableParallelism())),
     });
   }
@@ -726,7 +727,8 @@ export async function redactTextAsync(text: string): Promise<string> {
 
 /**
  * Streams line-oriented text or UTF-8 byte chunks through `@betterleaks/sdk`'s `redactText()` in
- * ~4 MiB complete-line batches (never splitting mid-line, with `stripBase64Images` applied per
+ * ~1 MiB complete-line batches (never splitting mid-line, pipelined through a bounded in-order
+ * sliding window for deterministic output order and SHA-256, with `stripBase64Images` applied per
  * line and `gitleaks` CLI fallback on unsupported platforms). Yields exact UTF-8 redacted chunks
  * and fails closed if neither engine is available.
  */
@@ -790,26 +792,50 @@ export async function* redactLinesStream(
   }
 
   if (nativeRedactor !== undefined) {
+    const maxInFlight = Math.max(
+      1,
+      Math.min(MAX_REDACT_STREAM_CONCURRENCY, os.availableParallelism()),
+    );
+    const inFlight: Promise<string>[] = [];
+    const dispatchBatch = (chunk: string): Promise<string> => {
+      const promise = nativeRedactor.redactText(chunk);
+      // Prevent unhandled rejection warnings if an earlier batch or AbortSignal throws first.
+      void promise.catch((): undefined => undefined);
+      return promise;
+    };
+
     let batch = '';
     let batchBytes = 0;
     for await (const line of maybeStripInput(input)) {
       signal?.throwIfAborted();
       const lineBytes = Buffer.byteLength(line, 'utf8');
       if (batchBytes > 0 && batchBytes + lineBytes > REDACT_STREAM_BATCH_BYTES) {
-        const redactedBatch = await nativeRedactor.redactText(batch);
-        signal?.throwIfAborted();
-        yield redactedBatch;
+        inFlight.push(dispatchBatch(batch));
         batch = '';
         batchBytes = 0;
+        if (inFlight.length >= maxInFlight) {
+          const oldest = inFlight.shift();
+          if (oldest !== undefined) {
+            const redactedBatch = await oldest;
+            signal?.throwIfAborted();
+            yield redactedBatch;
+          }
+        }
       }
       batch += line;
       batchBytes += lineBytes;
     }
     if (batch.length > 0) {
       signal?.throwIfAborted();
-      const redactedBatch = await nativeRedactor.redactText(batch);
-      signal?.throwIfAborted();
-      yield redactedBatch;
+      inFlight.push(dispatchBatch(batch));
+    }
+    while (inFlight.length > 0) {
+      const oldest = inFlight.shift();
+      if (oldest !== undefined) {
+        const redactedBatch = await oldest;
+        signal?.throwIfAborted();
+        yield redactedBatch;
+      }
     }
     return;
   }
