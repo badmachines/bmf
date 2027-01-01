@@ -2620,6 +2620,9 @@ async function detectCurrentPrNumber(params: {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly runner: ReviewProcessRunner;
 }): Promise<number | undefined> {
+  if (params.env['PATH'] === undefined || params.env['PATH'].trim().length === 0) {
+    return undefined;
+  }
   try {
     const ghEnv: Record<string, string> = buildScrubbedEnv(params.env);
     for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR', 'GH_HOST', 'XDG_CONFIG_HOME'] as const) {

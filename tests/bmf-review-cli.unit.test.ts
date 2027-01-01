@@ -2651,6 +2651,7 @@ describe('zero-flag bmf review, auto-base detection, local receipt cache, and bm
         // 2. Retry via CLI `bmf review --base main` after outage clears -> 0 LLM calls, clear UX note, submits!
         submitShouldFail = false;
         const retryHumanOut: string[] = [];
+        const retryStderr: string[] = [];
         const retryExit = await runFactoryCli(['review', '--base', 'main'], {
           cwd: repoDir,
           env,
@@ -2660,9 +2661,15 @@ describe('zero-flag bmf review, auto-base detection, local receipt cache, and bm
           writeStdout: (t): void => {
             retryHumanOut.push(t);
           },
-          writeStderr: (): void => undefined,
+          writeStderr: (t): void => {
+            retryStderr.push(t);
+          },
         });
-        assert.equal(retryExit, 0);
+        assert.equal(
+          retryExit,
+          0,
+          `Expected retryExit=0; stdout=${retryHumanOut.join('')}; stderr=${retryStderr.join('')}`,
+        );
         assert.equal(adapterCalls, 1, 'Retry must reuse cached receipt without re-running LLM');
         assert.equal(submitCalls, 2);
         assert.ok(
