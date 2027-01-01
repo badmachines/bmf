@@ -18,6 +18,7 @@
   },
   "files": [
     "dist/src",
+    "dist/package.json",
     "README.md",
     "SKILL.md",
     "LICENSE-MIT",
