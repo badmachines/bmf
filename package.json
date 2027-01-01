@@ -1,6 +1,6 @@
 {
   "name": "@badmachines/bmf",
-  "version": "2.38.0",
+  "version": "2.38.1",
   "description": "Standalone CLI client for Badmachines Factory: pre-push review, memory sync/search, work graphs, change ops, live events, and diagnostics.",
   "license": "MIT OR Apache-2.0",
   "type": "module",
