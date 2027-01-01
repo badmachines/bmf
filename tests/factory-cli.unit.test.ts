@@ -6,7 +6,10 @@
  */
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { formatBmfGroupHelp, formatBmfRootHelp, runFactoryCli } from '../src/cli/factory-cli.js';
 import { BMF_PACKAGE_VERSION } from '../src/version.js';
@@ -150,10 +153,22 @@ describe('bmf CLI help output', () => {
     assert.ok(tasksHelp.stdout.includes('link'));
   });
 
-  it('reports package version from --version', async () => {
+  it('reports package version matching package.json from BMF_PACKAGE_VERSION and --version', async () => {
+    const repoPackageJsonPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '..',
+      '..',
+      'package.json',
+    );
+    const parsed: unknown = JSON.parse(fs.readFileSync(repoPackageJsonPath, 'utf8'));
+    assert.ok(typeof parsed === 'object' && parsed !== null && 'version' in parsed);
+    const expectedVersion = parsed.version;
+    assert.ok(typeof expectedVersion === 'string' && expectedVersion.length > 0);
+    assert.equal(BMF_PACKAGE_VERSION, expectedVersion);
+
     const result = await captureCli(['--version']);
     assert.equal(result.code, 0);
     assert.equal(result.stderr, '');
-    assert.ok(result.stdout.includes(BMF_PACKAGE_VERSION));
+    assert.ok(result.stdout.includes(expectedVersion));
   });
 });

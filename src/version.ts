@@ -3,5 +3,7 @@
  * help output, and the self-updater.
  */
 
+import packageJson from '../package.json' with { type: 'json' };
+
 /** Published `@badmachines/bmf` package version. */
-export const BMF_PACKAGE_VERSION = '2.39.0';
+export const BMF_PACKAGE_VERSION: string = packageJson.version;
