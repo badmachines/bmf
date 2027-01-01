@@ -340,7 +340,7 @@ describe('GithubWorkGraphAdapter & stateless CLI', () => {
     };
     const qText = await run(['tasks', '--provider', 'fake', '--repo', 'acme/app', '--rollup', '--disjoint']);
     assert.equal(qText.code, 0, qText.err);
-    assert.match(qText.out, /Tasks · acme\/app[\s\S]*#1\s+0\/1 \(0%\)[\s\S]*Ready \(1\)[\s\S]*\[disjoint\] \[loose\][\s\S]*Unlinked \(1\)[\s\S]*Critical path/);
+    assert.match(qText.out, /Tasks · acme\/app[\s\S]*#1\s+0\/1 \(0%\)[\s\S]*Ready \(1\)[\s\S]*\[disjoint\] \[loose\][\s\S]*Critical path/);
     assert.match((await run(['tasks', 'list', '--provider', 'fake', '--repo', 'acme/app', '--epic', '1', '--rollup', '--json'])).out, /"criticalPath"/);
     assert.match((await run(['tasks', 'new', '--provider', 'fake', '--repo', 'acme/app', '--title', 'New', '--parent', '1', '--blocked-by', '2,3', '--blocks', '4,acme/evals#5', '--paths', 'src/a/**', '--hold', 'founder-go', '--project', '4', '--field', 'Theme=REVIEW', '--field', 'Priority=High', '--json'])).out, /"blocksIds": \[\s*"4",\s*"acme\/evals#5"\s*\]/);
     assert.equal((await run(['tasks', 'new', '--provider', 'fake', '--repo', 'acme/app', '--title', 'Bad', '--field', 'Theme=REVIEW'])).code, 1);

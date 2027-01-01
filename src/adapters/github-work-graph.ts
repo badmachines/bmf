@@ -804,9 +804,14 @@ export class GithubWorkGraphAdapter implements WorkGraphPort {
             throw err;
           }
           omitProjectItems = true;
-          process.stderr.write(
-            '[work-graph] Warning: GitHub token lacks read:project scope; retrying issue enrichment without ProjectV2 status fields.\n',
-          );
+          if (
+            process.env['BMF_DEBUG'] === '1' ||
+            (process.env['DEBUG'] !== undefined && process.env['DEBUG'].trim().length > 0)
+          ) {
+            process.stderr.write(
+              '[work-graph] Warning: GitHub token lacks read:project scope; retrying issue enrichment without ProjectV2 status fields.\n',
+            );
+          }
           data = await this.transport.query(
             GQL.enrichNodesWithoutProjectItems,
             { ids: chunk },
