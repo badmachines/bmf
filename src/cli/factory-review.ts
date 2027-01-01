@@ -92,6 +92,8 @@ import {
 } from '../domain/types.js';
 import {
   MAX_PREPUSH_UNIFIED_DIFF_CHARS,
+  prepushReviewAcceptedResponseSchema,
+  prepushReviewJobStatusResponseSchema,
   prepushReviewResponseSchema,
   type PrepushReviewResponse,
 } from '../contracts/prepush-review-wire.js';
@@ -248,6 +250,9 @@ export interface BmfReviewSubmitOptions extends FactoryAuthOptions {
   readonly shadow?: boolean;
   readonly allowDirty?: boolean;
   readonly isShadowRun?: boolean;
+  readonly prNumber?: number;
+  readonly previousTreeSha?: string;
+  readonly unifiedDiff?: string;
   readonly policyDigest?: string;
   readonly ttlMs?: number;
   readonly tenant?: string;
@@ -306,6 +311,7 @@ export interface BmfReviewRunOptions extends FactoryAuthOptions {
   readonly repo?: string;
   readonly mode?: ReviewRunMode;
   readonly round?: number;
+  readonly prNumber?: number;
   readonly previousTreeSha?: string;
   readonly carriedFindings?: readonly ReviewFinding[];
   readonly shadow?: boolean;
@@ -1694,6 +1700,9 @@ export async function runBmfReviewSubmit(
       prDeltaDigest: localCtx.prDeltaDigest,
       touchedPaths: localCtx.touchedPaths,
       isShadow,
+      ...(options.prNumber === undefined ? {} : { prNumber: options.prNumber }),
+      ...(options.previousTreeSha === undefined ? {} : { previousTreeSha: options.previousTreeSha }),
+      ...(options.unifiedDiff === undefined ? {} : { unifiedDiff: options.unifiedDiff }),
       ...(normalizedPolicyDigest === undefined ? {} : { policyDigest: normalizedPolicyDigest }),
       ...(options.ttlMs === undefined ? {} : { ttlMs: options.ttlMs }),
     }),
@@ -2606,6 +2615,40 @@ export async function loadLocalReviewTomlDefaults(
   };
 }
 
+async function detectCurrentPrNumber(params: {
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly runner: ReviewProcessRunner;
+}): Promise<number | undefined> {
+  try {
+    const ghEnv: Record<string, string> = buildScrubbedEnv(params.env);
+    for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR', 'GH_HOST', 'XDG_CONFIG_HOME'] as const) {
+      const value = params.env[key];
+      if (value !== undefined) {
+        ghEnv[key] = value;
+      }
+    }
+    const res = await params.runner({
+      bin: 'gh',
+      argv: ['pr', 'view', '--json', 'number', '-q', '.number'],
+      cwd: params.cwd,
+      env: ghEnv,
+      timeoutMs: 5_000,
+    });
+    if (res.exitCode !== 0) {
+      return undefined;
+    }
+    const raw = res.stdout.trim();
+    if (!/^[1-9][0-9]*$/.test(raw)) {
+      return undefined;
+    }
+    const num = Number(raw);
+    return Number.isSafeInteger(num) && num >= 1 ? num : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function runBmfReviewRun(
   options: BmfReviewRunOptions = {},
 ): Promise<BmfReviewRunReport> {
@@ -2623,7 +2666,6 @@ export async function runBmfReviewRun(
   const effectiveSubmit = options.submit ?? tomlDefaults.submit;
 
   let mode: ReviewRunMode;
-  let detectedLocalAdapters: readonly LocalCliReviewAdapterKind[] | undefined;
   if (effectiveModeOpt !== undefined) {
     mode = effectiveModeOpt;
   } else if (
@@ -2632,8 +2674,7 @@ export async function runBmfReviewRun(
   ) {
     mode = 'local';
   } else {
-    detectedLocalAdapters = await detectAvailableLocalReviewAdapters(env);
-    mode = detectedLocalAdapters.length > 0 ? 'local' : 'server';
+    mode = 'server';
   }
 
   if (!Number.isSafeInteger(round) || round < 1 || round > MAX_INNER_REVIEW_ROUNDS) {
@@ -2665,6 +2706,13 @@ export async function runBmfReviewRun(
     options.authorSessionId?.trim() ||
     env['FACTORY_SESSION_ID']?.trim() ||
     `author_${localCtx.headSha.slice(0, 12)}`;
+
+  const prNumber =
+    options.prNumber !== undefined
+      ? options.prNumber
+      : options.runner === undefined
+        ? await detectCurrentPrNumber({ cwd: localCtx.checkoutDir, env, runner })
+        : undefined;
 
   if (mode === 'server') {
     const gitEnv = buildScrubbedEnv(env);
@@ -2704,11 +2752,13 @@ export async function runBmfReviewRun(
       ...(auth.tenantId === undefined ? {} : { 'X-Factory-Tenant-Id': auth.tenantId }),
     };
 
+    const timeoutMs = options.timeoutMs ?? SERVER_REVIEW_TIMEOUT_MS;
+    const deadlineMs = Date.now() + timeoutMs;
     const response = await fetchFn(`${auth.serverUrl}/api/v1/review/prepush`, {
       method: 'POST',
       headers: withCliTraceparent(headers),
       redirect: 'error',
-      signal: buildRequestSignal(options.timeoutMs ?? SERVER_REVIEW_TIMEOUT_MS, options.signal),
+      signal: buildRequestSignal(timeoutMs, options.signal),
       body: JSON.stringify({
         repo: localCtx.repo,
         baseSha: localCtx.baseSha,
@@ -2716,7 +2766,13 @@ export async function runBmfReviewRun(
         treeSha: localCtx.treeSha,
         unifiedDiff,
         round,
-        ...(previousTreeSha === undefined ? {} : { previousHeadSha: previousTreeSha }),
+        async: true,
+        prDeltaDigest: localCtx.prDeltaDigest,
+        touchedPaths: localCtx.touchedPaths,
+        ...(prNumber === undefined ? {} : { prNumber }),
+        ...(previousTreeSha === undefined
+          ? {}
+          : { previousHeadSha: previousTreeSha, previousTreeSha }),
         ...(options.carriedFindings !== undefined && options.carriedFindings.length > 0
           ? { priorBlockingFindings: options.carriedFindings }
           : {}),
@@ -2741,18 +2797,137 @@ export async function runBmfReviewRun(
         cause: err,
       });
     }
-    const parsed = prepushReviewResponseSchema.safeParse(jsonBody);
-    if (!parsed.success) {
-      const detail = parsed.error.issues
-        .slice(0, 4)
-        .map((issue): string => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
-        .join('; ');
-      throw new PermanentFactoryError(
-        `Invalid schema from POST /api/v1/review/prepush: ${detail}`,
-      );
-    }
 
-    const serverData = parsed.data;
+    let serverData: PrepushReviewResponse;
+    if (response.status === 202) {
+      const acceptedParsed = prepushReviewAcceptedResponseSchema.safeParse(jsonBody);
+      if (!acceptedParsed.success) {
+        const detail = acceptedParsed.error.issues
+          .slice(0, 4)
+          .map((issue): string => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
+          .join('; ');
+        throw new PermanentFactoryError(
+          `Invalid async 202 schema from POST /api/v1/review/prepush: ${detail}`,
+        );
+      }
+      const { jobId } = acceptedParsed.data;
+      const hasExplicitToken =
+        (options.token?.trim().length ?? 0) > 0 ||
+        (env['FACTORY_REVIEW_TOKEN']?.trim().length ?? 0) > 0 ||
+        (env['BMF_TOKEN']?.trim().length ?? 0) > 0;
+      let pollAuth = auth;
+      let pollDelayMs = Math.min(acceptedParsed.data.pollAfterMs, 10_000);
+      let completedResult: PrepushReviewResponse | undefined;
+      let refreshedAfter401 = false;
+      while (completedResult === undefined) {
+        const remainingMs = deadlineMs - Date.now();
+        if (remainingMs <= 0) {
+          throw new PermanentFactoryError(
+            `Timed out waiting for async pre-push review job ${jobId} after ${timeoutMs}ms`,
+          );
+        }
+        if (options.signal?.aborted === true) {
+          throw new PermanentFactoryError(
+            `Async pre-push review job ${jobId} aborted by caller`,
+          );
+        }
+        if (!refreshedAfter401) {
+          await new Promise<void>((resolve, reject) => {
+            const waitMs = Math.min(pollDelayMs, Math.max(1, remainingMs));
+            const onAbort = (): void => {
+              clearTimeout(timer);
+              reject(
+                new PermanentFactoryError(`Async pre-push review job ${jobId} aborted by caller`),
+              );
+            };
+            const timer = setTimeout((): void => {
+              options.signal?.removeEventListener('abort', onAbort);
+              resolve();
+            }, waitMs);
+            if (options.signal !== undefined) {
+              options.signal.addEventListener('abort', onAbort, { once: true });
+            }
+          });
+        }
+        const pollRemainingMs = Math.max(1_000, deadlineMs - Date.now());
+        const pollUrl = `${pollAuth.serverUrl}/api/v1/review/prepush/jobs/${encodeURIComponent(jobId)}`;
+        const pollResponse = await fetchFn(pollUrl, {
+          method: 'GET',
+          headers: withCliTraceparent({
+            Authorization: `Bearer ${pollAuth.accessToken}`,
+            accept: 'application/json',
+            ...(pollAuth.tenantId === undefined ? {} : { 'X-Factory-Tenant-Id': pollAuth.tenantId }),
+          }),
+          redirect: 'error',
+          signal: buildRequestSignal(pollRemainingMs, options.signal),
+        });
+        if (pollResponse.status === 401 && !hasExplicitToken && !refreshedAfter401) {
+          await pollResponse.body?.cancel().catch((): void => undefined);
+          refreshedAfter401 = true;
+          const refreshed = await ensureValidFactoryAuth({ ...options, forceRefresh: true });
+          pollAuth = {
+            ...pollAuth,
+            serverUrl: refreshed.auth.serverUrl,
+            accessToken: refreshed.auth.accessToken,
+          };
+          continue;
+        }
+        refreshedAfter401 = false;
+        const pollRawBody = await pollResponse.text();
+        if (!pollResponse.ok) {
+          throw formatServerHttpError(
+            `GET /api/v1/review/prepush/jobs/${jobId}`,
+            pollResponse.status,
+            pollResponse.statusText,
+            pollRawBody,
+          );
+        }
+        let pollJson: unknown;
+        try {
+          pollJson = JSON.parse(pollRawBody);
+        } catch (err) {
+          throw new PermanentFactoryError(
+            `GET /api/v1/review/prepush/jobs/${jobId} returned invalid JSON`,
+            { cause: err },
+          );
+        }
+        const pollParsed = prepushReviewJobStatusResponseSchema.safeParse(pollJson);
+        if (!pollParsed.success) {
+          const detail = pollParsed.error.issues
+            .slice(0, 4)
+            .map((issue): string => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
+            .join('; ');
+          throw new PermanentFactoryError(
+            `Invalid schema from GET /api/v1/review/prepush/jobs/${jobId}: ${detail}`,
+          );
+        }
+        if (pollParsed.data.status === 'completed') {
+          completedResult = pollParsed.data.result;
+        } else if (pollParsed.data.status === 'failed') {
+          throw formatServerHttpError(
+            'POST /api/v1/review/prepush',
+            pollParsed.data.errorStatus,
+            'Async review failed',
+            JSON.stringify(pollParsed.data.error),
+          );
+        } else {
+          pollDelayMs = Math.min(pollParsed.data.pollAfterMs, 10_000);
+        }
+      }
+      serverData = completedResult;
+    } else {
+      const parsed = prepushReviewResponseSchema.safeParse(jsonBody);
+      if (!parsed.success) {
+        const detail = parsed.error.issues
+          .slice(0, 4)
+          .map((issue): string => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
+          .join('; ');
+        throw new PermanentFactoryError(
+          `Invalid schema from POST /api/v1/review/prepush: ${detail}`,
+        );
+      }
+      serverData = parsed.data;
+    }
     const receipt = buildReceiptFromServerResponse({
       serverResponse: serverData,
       localCtx,
@@ -2849,6 +3024,8 @@ export async function runBmfReviewRun(
           cwd,
           receipt: cachedReceipt,
           localContext: submitLocalContext,
+          ...(prNumber === undefined ? {} : { prNumber }),
+          ...(previousTreeSha === undefined ? {} : { previousTreeSha }),
           ...(options.allowDirty === undefined ? {} : { allowDirty: options.allowDirty }),
           ...(options.isShadowRun === undefined ? {} : { isShadowRun: options.isShadowRun }),
         });
@@ -2900,6 +3077,8 @@ export async function runBmfReviewRun(
     }
   }
 
+  const detectedLocalAdapters =
+    effectiveAdapterNames === undefined ? await detectAvailableLocalReviewAdapters(env) : undefined;
   const adapterNames =
     effectiveAdapterNames ??
     (detectedLocalAdapters !== undefined && detectedLocalAdapters.length > 0
@@ -2986,11 +3165,27 @@ export async function runBmfReviewRun(
 
   let submission: BmfReviewSubmitReport | undefined;
   if (shouldSubmit) {
+    let submitUnifiedDiff: string | undefined;
+    if (prNumber !== undefined && poolResult.verdict === 'action_required') {
+      const diffRes = await runner({
+        bin: 'git',
+        argv: [...SAFE_GIT_ARGS, 'diff', '--no-ext-diff', localCtx.baseSha, localCtx.treeSha],
+        cwd: localCtx.checkoutDir,
+        env: buildScrubbedEnv(env),
+        timeoutMs: GIT_INSPECT_TIMEOUT_MS,
+      });
+      if (diffRes.exitCode === 0 && diffRes.stdout.length <= MAX_PREPUSH_UNIFIED_DIFF_CHARS) {
+        submitUnifiedDiff = diffRes.stdout;
+      }
+    }
     submission = await runBmfReviewSubmit({
       ...options,
       cwd,
       receipt: poolResult.receipt,
       localContext: localCtx,
+      ...(prNumber === undefined ? {} : { prNumber }),
+      ...(previousTreeSha === undefined ? {} : { previousTreeSha }),
+      ...(submitUnifiedDiff === undefined ? {} : { unifiedDiff: submitUnifiedDiff }),
       ...(options.allowDirty === undefined ? {} : { allowDirty: options.allowDirty }),
       ...(options.isShadowRun === undefined ? {} : { isShadowRun: options.isShadowRun }),
     });

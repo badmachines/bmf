@@ -124,6 +124,8 @@ export interface ClaimFactoryTaskOptions extends FactoryBacklogBaseOptions {
 export interface AdvanceFactoryTaskOptions extends FactoryBacklogBaseOptions {
   readonly sessionId: string;
   readonly stage: string;
+  readonly agentId: string;
+  readonly leaseEpoch: number;
   readonly evidence?: string;
 }
 
@@ -395,12 +397,21 @@ export async function advanceFactoryTask(
   if (stage.length === 0) {
     throw new PermanentFactoryError('Target stage is required');
   }
+  const agentId = options.agentId.trim();
+  if (agentId.length === 0) {
+    throw new PermanentFactoryError('Agent ID is required');
+  }
+  if (!Number.isSafeInteger(options.leaseEpoch) || options.leaseEpoch < 1) {
+    throw new PermanentFactoryError('Lease epoch must be a positive integer');
+  }
   const { payload } = await callFactoryTaskMcp(
     options,
     {
       action: 'advance',
       sessionId,
-      stage,
+      agentId,
+      leaseEpoch: options.leaseEpoch,
+      nextStage: stage,
       ...(options.evidence === undefined ? {} : { verificationEvidence: options.evidence }),
     },
     "task(action='advance')",

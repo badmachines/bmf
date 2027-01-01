@@ -21,7 +21,7 @@ import {
   renderTasksReport,
 } from '../src/cli/bmf-ui.js';
 import { saveFactoryAuthState } from '../src/cli/factory-auth.js';
-import { dispatchFactoryBacklog } from '../src/cli/factory-backlog.js';
+import { advanceFactoryTask, dispatchFactoryBacklog } from '../src/cli/factory-backlog.js';
 import { runBmfDoctor } from '../src/cli/factory-doctor.js';
 import { loadLocalReviewTomlDefaults } from '../src/cli/factory-review.js';
 import { runBmfMemorySearch } from '../src/cli/memory-search-cli.js';
@@ -364,5 +364,108 @@ describe('bmf dogfood UX fixes and backlog CLI', () => {
     assert.equal(report.checkpoints.length, 2);
     assert.equal(report.checkpoints[0]?.id, 'cp:1');
     assert.equal(report.checkpoints[1]?.id, 'cp:2');
+  });
+
+  it('sends nextStage, agentId, and leaseEpoch in advanceFactoryTask and rejects missing fields', async () => {
+    const capturedToolCalls: Array<Record<string, unknown>> = [];
+    const mcpFetch: FetchLike = async (_input, init) => {
+      const rawBody = typeof init?.body === 'string' ? init.body : '';
+      const parsedBody: unknown = rawBody.length > 0 ? JSON.parse(rawBody) : {};
+      if (parsedBody !== null && typeof parsedBody === 'object' && 'method' in parsedBody) {
+        const method = parsedBody.method;
+        const id = 'id' in parsedBody ? parsedBody.id : 1;
+        if (method === 'initialize') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                protocolVersion: '2025-03-26',
+                capabilities: { tools: {} },
+                serverInfo: { name: 'factory-test', version: '1.0.0' },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (method === 'notifications/initialized') {
+          return new Response(null, { status: 202 });
+        }
+        if (method === 'tools/call' && 'params' in parsedBody) {
+          const params = parsedBody.params;
+          if (params !== null && typeof params === 'object' && 'arguments' in params) {
+            const args = params.arguments;
+            if (args !== null && typeof args === 'object' && !Array.isArray(args)) {
+              const record: Record<string, unknown> = {};
+              for (const [k, v] of Object.entries(args)) {
+                record[k] = v;
+              }
+              capturedToolCalls.push(record);
+            }
+          }
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify({ ok: true, stage: 'in_review' }) }],
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 400 });
+    };
+
+    await assert.rejects(
+      () =>
+        advanceFactoryTask({
+          serverUrl: 'https://factory.badmachines.ai',
+          token: 'tok_test',
+          sessionId: 'sess_1',
+          stage: 'in_review',
+          agentId: '   ',
+          leaseEpoch: 1,
+          fetchFn: mcpFetch,
+        }),
+      /Agent ID is required/,
+    );
+    await assert.rejects(
+      () =>
+        advanceFactoryTask({
+          serverUrl: 'https://factory.badmachines.ai',
+          token: 'tok_test',
+          sessionId: 'sess_1',
+          stage: 'in_review',
+          agentId: 'agent_1',
+          leaseEpoch: 0,
+          fetchFn: mcpFetch,
+        }),
+      /Lease epoch must be a positive integer/,
+    );
+
+    const res = await advanceFactoryTask({
+      serverUrl: 'https://factory.badmachines.ai',
+      token: 'tok_test',
+      tenantId: 'badmachines',
+      sessionId: 'sess_1',
+      stage: 'in_review',
+      agentId: 'agent_1',
+      leaseEpoch: 2,
+      evidence: 'unit tests green',
+      fetchFn: mcpFetch,
+    });
+    assert.deepEqual(res, { ok: true, stage: 'in_review' });
+    assert.deepEqual(capturedToolCalls, [
+      {
+        action: 'advance',
+        sessionId: 'sess_1',
+        agentId: 'agent_1',
+        leaseEpoch: 2,
+        nextStage: 'in_review',
+        verificationEvidence: 'unit tests green',
+      },
+    ]);
   });
 });

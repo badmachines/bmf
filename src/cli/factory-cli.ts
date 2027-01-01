@@ -500,7 +500,7 @@ const REVIEW_RUN_FLAGS = {
   mode: Flag.optional(
     Flag.Literals('mode', REVIEW_RUN_MODES).pipe(
       Flag.withDescription(
-        'Review execution mode: local (default when a local reviewer is installed) or server',
+        'Review execution mode: server (default) or local',
       ),
     ),
   ),
@@ -529,6 +529,11 @@ const REVIEW_RUN_FLAGS = {
   previousTreeSha: Flag.optional(
     nonEmptyStringFlag('previous-tree-sha').pipe(
       Flag.withDescription('Prior 40-char git tree SHA required for incremental Round 2+ reviews'),
+    ),
+  ),
+  pr: Flag.optional(
+    boundedIntFlag('pr', 1, 10_000_000).pipe(
+      Flag.withDescription('Associated pull request number for Round-1->Round-2 review memory staging'),
     ),
   ),
   authorSessionId: Flag.optional(
@@ -1274,6 +1279,7 @@ export function createFactoryCliCommand(deps: FactoryCliDeps = {}): CliCommand<'
         adapterRaw === undefined ? undefined : parseLocalReviewAdapterList(adapterRaw);
       const model = optionToUndefined(config.model);
       const previousTreeSha = optionToUndefined(config.previousTreeSha);
+      const prNumber = optionToUndefined(config.pr);
       const authorSessionId = optionToUndefined(config.authorSessionId);
       const submit = optionToUndefined(config.submit);
       const tenant = optionToUndefined(config.tenant);
@@ -1297,6 +1303,7 @@ export function createFactoryCliCommand(deps: FactoryCliDeps = {}): CliCommand<'
         ...(adapterNames === undefined ? {} : { adapterNames }),
         ...(model === undefined ? {} : { model }),
         ...(previousTreeSha === undefined ? {} : { previousTreeSha }),
+        ...(prNumber === undefined ? {} : { prNumber }),
         ...(authorSessionId === undefined ? {} : { authorSessionId }),
         ...(tenant === undefined ? {} : { tenant }),
         ...(token === undefined ? {} : { token }),

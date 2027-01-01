@@ -140,6 +140,8 @@ export interface TasksCliIo extends ResolveCliRepoOptions {
   readonly advanceTask?: (input: {
     readonly sessionId: string;
     readonly stage: string;
+    readonly agentId: string;
+    readonly leaseEpoch: number;
     readonly evidence?: string;
     readonly tenantId?: string;
   }) => Promise<unknown>;
@@ -754,6 +756,12 @@ export function createTasksCommand(io: TasksCliIo): CliCommand<'tasks'> {
       stage: Argument.String('stage').pipe(
         Argument.withDescription('Target multiplayer task stage'),
       ),
+      agentId: nonEmptyStringFlag('agent-id').pipe(
+        Flag.withDescription('Claimed agent ID matching the active lease'),
+      ),
+      leaseEpoch: boundedIntFlag('lease-epoch', 1, 1_000_000).pipe(
+        Flag.withDescription('Active positive lease epoch returned by claim'),
+      ),
       evidence: nonEmptyStringFlag('evidence').pipe(
         Flag.withDescription('Optional verification evidence summary'),
         Flag.optional,
@@ -774,6 +782,8 @@ export function createTasksCommand(io: TasksCliIo): CliCommand<'tasks'> {
         const payload = await io.advanceTask({
           sessionId: parsed.sessionId,
           stage: parsed.stage,
+          agentId: parsed.agentId,
+          leaseEpoch: parsed.leaseEpoch,
           ...(evidence === undefined ? {} : { evidence }),
           ...(tenantId === undefined ? {} : { tenantId }),
         });

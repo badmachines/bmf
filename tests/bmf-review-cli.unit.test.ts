@@ -2451,7 +2451,7 @@ describe('zero-flag bmf review, auto-base detection, local receipt cache, and bm
           XDG_CACHE_HOME: cacheDir,
         };
         const out1: string[] = [];
-        const exit1 = await runFactoryCli(['review'], {
+        const exit1 = await runFactoryCli(['review', '--mode', 'local'], {
           cwd: repoDir,
           env: savedAuthEnv,
           isTty: false,
@@ -2477,7 +2477,9 @@ describe('zero-flag bmf review, auto-base detection, local receipt cache, and bm
           XDG_CACHE_HOME: cacheDir,
         };
         const dryOut: string[] = [];
-        const dryExit = await runFactoryCli(['review', '--no-submit', '--fresh', '--json'], {
+        const dryExit = await runFactoryCli(
+          ['review', '--mode', 'local', '--no-submit', '--fresh', '--json'],
+          {
           cwd: repoDir,
           env: bmfTokenEnv,
           processRunner: mockRunner,
@@ -2500,7 +2502,7 @@ describe('zero-flag bmf review, auto-base detection, local receipt cache, and bm
 
         // 3. Zero-flag `bmf review --json` with BMF_TOKEN -> reuses warm receipt cache and auto-submits via BMF_TOKEN!
         const bmfOut: string[] = [];
-        const bmfExit = await runFactoryCli(['review', '--json'], {
+        const bmfExit = await runFactoryCli(['review', '--mode', 'local', '--json'], {
           cwd: repoDir,
           env: bmfTokenEnv,
           processRunner: mockRunner,
@@ -3344,6 +3346,284 @@ describe('bmf review status --local — offline receipt cache & shadow untracked
         fetchFn: forbiddingLocalFetch,
       });
       assert.equal(shadowStatus.attested, false);
+    });
+  });
+
+  it('defaults bare bmf review to server, ignores mode="auto" in factory.toml, sends delta metadata + async:true, and polls 202 jobs', async () => {
+    await withTempDir(async (tmpDir) => {
+      const { repoDir } = await createSampleGitRepo(tmpDir);
+      const localCtx = await captureLocalReviewTreeContext({
+        cwd: repoDir,
+        baseRef: 'main',
+        shadow: false,
+      });
+
+      const cfgDir = path.join(repoDir, '.badmachines');
+      await fs.mkdir(cfgDir, { recursive: true });
+      await fs.writeFile(path.join(cfgDir, 'factory.toml'), '[review]\nmode = "auto"\n', 'utf8');
+      const tomlDefaults = await loadLocalReviewTomlDefaults(repoDir);
+      assert.equal(tomlDefaults.mode, undefined);
+
+      let postBody: Record<string, unknown> | undefined;
+      let pollCount = 0;
+      const jobId = 'prjob_0123456789abcdef01234567';
+      const signingSecret = 'bmf-async-test-signing-secret-32-chars';
+      const attestation = await signPrepushReviewVerdict({
+        tenantId: 'badmachines',
+        repo: localCtx.repo,
+        baseSha: localCtx.baseSha,
+        treeSha: localCtx.treeSha,
+        reviewerFingerprint: 'noodlbox-native:v1',
+        verdict: 'pass',
+        blockingCount: 0,
+        findings: [],
+        summary: 'Async server pass.',
+        prDeltaDigest: localCtx.prDeltaDigest,
+        touchedPaths: localCtx.touchedPaths,
+        nowMs: Date.now(),
+        ttlMs: 300_000,
+        secret: signingSecret,
+      });
+      const completedPayload = {
+        status: 'ok' as const,
+        verdict: 'pass' as const,
+        cacheKey: attestation.cacheKey,
+        reviewerFingerprint: attestation.reviewerFingerprint,
+        blockingCount: 0,
+        heldCount: 0,
+        findings: [],
+        summary: 'Async server pass.',
+        fixBrief: 'Pass.',
+        cached: false,
+        issuedAt: attestation.issuedAt,
+        expiresAt: attestation.expiresAt,
+        attestation,
+      };
+
+      const server = await listenHttpServer(async (req, res) => {
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        if (handleAuthScopeRoutes(req, res, reqUrl, TEST_ACCESS_TOKEN)) {
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/review/prepush') {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+          }
+          const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (typeof parsed === 'object' && parsed !== null) {
+            postBody = Object.fromEntries(Object.entries(parsed));
+          }
+          res.writeHead(202, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              status: 'pending',
+              jobId,
+              pollAfterMs: 10,
+              repo: localCtx.repo,
+              baseSha: localCtx.baseSha,
+              headSha: localCtx.headSha,
+              treeSha: localCtx.treeSha,
+            }),
+          );
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === `/api/v1/review/prepush/jobs/${jobId}`) {
+          pollCount += 1;
+          if (pollCount === 1) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                status: 'running',
+                jobId,
+                pollAfterMs: 10,
+                elapsedMs: 12,
+              }),
+            );
+          } else if (pollCount === 2) {
+            res.writeHead(401, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Unauthorized' }));
+          } else {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                status: 'completed',
+                jobId,
+                elapsedMs: 35,
+                result: completedPayload,
+              }),
+            );
+          }
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/token') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              access_token: 'refreshed-access-token',
+              refresh_token: 'refreshed-refresh-token',
+              token_type: 'Bearer',
+              expires_in: 300,
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      try {
+        const authCfg = path.join(tmpDir, 'auth-cfg');
+        const env = {
+          ...(await seedStoredWorkosAuth(authCfg, server.baseUrl)),
+          PATH: process.env['PATH'] ?? '',
+        };
+        const report = await runBmfReviewRun({
+          cwd: repoDir,
+          baseRef: 'main',
+          prNumber: 217,
+          round: 2,
+          previousTreeSha: '1'.repeat(40),
+          env,
+        });
+        assert.equal(report.mode, 'server');
+        assert.equal(report.verdict, 'pass');
+        assert.equal(pollCount, 3);
+        assert.equal(postBody?.['async'], true);
+        assert.equal(postBody?.['prNumber'], 217);
+        assert.equal(postBody?.['previousTreeSha'], '1'.repeat(40));
+        assert.equal(postBody?.['previousHeadSha'], '1'.repeat(40));
+        assert.equal(postBody?.['prDeltaDigest'], localCtx.prDeltaDigest);
+        assert.deepEqual(postBody?.['touchedPaths'], localCtx.touchedPaths);
+      } finally {
+        await server.close();
+      }
+    });
+  });
+
+  it('submits qualified action_required blocking receipts with prNumber, previousTreeSha, and unifiedDiff when --submit is set', async () => {
+    await withTempDir(async (tmpDir) => {
+      const { repoDir } = await createSampleGitRepo(tmpDir);
+      const localCtx = await captureLocalReviewTreeContext({
+        cwd: repoDir,
+        baseRef: 'main',
+        shadow: false,
+      });
+
+      let submittedBody: Record<string, unknown> | undefined;
+      const signingSecret = 'bmf-submit-blocking-secret-32-chars!!';
+      const blockingFinding = {
+        file: 'src/app.ts',
+        line: 10,
+        severity: 'high' as const,
+        confidence: 'high' as const,
+        category: 'correctness' as const,
+        problem: 'Null dereference',
+        consequence: 'Crashes on missing value',
+        remedy: 'Guard before dereference',
+      };
+      const attestation = await signPrepushReviewVerdict({
+        tenantId: 'badmachines',
+        repo: localCtx.repo,
+        baseSha: localCtx.baseSha,
+        treeSha: localCtx.treeSha,
+        reviewerFingerprint: 'codex:local-v1',
+        verdict: 'action_required',
+        blockingCount: 1,
+        findings: [blockingFinding],
+        summary: 'One blocking finding.',
+        prDeltaDigest: localCtx.prDeltaDigest,
+        touchedPaths: localCtx.touchedPaths,
+        nowMs: Date.now(),
+        ttlMs: 300_000,
+        secret: signingSecret,
+      });
+
+      const server = await listenHttpServer(async (req, res) => {
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        if (handleAuthScopeRoutes(req, res, reqUrl, TEST_ACCESS_TOKEN)) {
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/review/prepush/submit') {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+          }
+          const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (typeof parsed === 'object' && parsed !== null) {
+            submittedBody = Object.fromEntries(Object.entries(parsed));
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              status: 'ok',
+              cacheKey: attestation.cacheKey,
+              verdict: 'action_required',
+              blockingCount: 1,
+              attestationSource: 'byo_submission',
+              isShadow: false,
+              reviewGateMode: 'native_or_byo',
+              issuedAt: attestation.issuedAt,
+              expiresAt: attestation.expiresAt,
+              attestation,
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      try {
+        const authCfg = path.join(tmpDir, 'auth-cfg');
+        const env = {
+          ...(await seedStoredWorkosAuth(authCfg, server.baseUrl)),
+          PATH: process.env['PATH'] ?? '',
+        };
+        const report = await runBmfReviewRun({
+          cwd: repoDir,
+          baseRef: 'main',
+          mode: 'local',
+          submit: true,
+          prNumber: 42,
+          previousTreeSha: '2'.repeat(40),
+          env,
+          adapters: [
+            {
+              id: 'codex-test',
+              kind: 'codex',
+              async review(req): Promise<ReviewReceiptV1> {
+                return {
+                  schema: 'review-receipt/v1',
+                  repo: req.repo,
+                  baseSha: req.baseSha,
+                  headSha: localCtx.headSha,
+                  treeSha: req.treeSha,
+                  verdict: 'action_required',
+                  blockingCount: 1,
+                  findings: [blockingFinding],
+                  summary: 'One blocking finding.',
+                  checksRun: [],
+                  reviewer: {
+                    adapter: 'codex',
+                    model: 'gpt-6.2-sol',
+                    lens: 'local-codex',
+                    sessionId: 'reviewer_test_1',
+                  },
+                  authorSessionId: 'author_test_1',
+                };
+              },
+            },
+          ],
+        });
+        assert.equal(report.verdict, 'action_required');
+        assert.equal(report.blockingCount, 1);
+        assert.equal(submittedBody?.['prNumber'], 42);
+        assert.equal(submittedBody?.['previousTreeSha'], '2'.repeat(40));
+        assert.equal(typeof submittedBody?.['unifiedDiff'], 'string');
+      } finally {
+        await server.close();
+      }
     });
   });
 });
