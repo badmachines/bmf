@@ -3889,7 +3889,7 @@ describe('bmf review status --local — offline receipt cache & shadow untracked
       assert.equal(deltaPass.priorFindingsCount, 1);
       assert.ok(capturedPrompt.includes('Unchecked null return on cold path.'));
       assert.ok(capturedPrompt.includes('export const keep = 42;'));
-      assert.ok(capturedPrompt.includes('Do NOT cold-review unchanged files'));
+      assert.ok(capturedPrompt.includes('Do NOT re-litigate unchanged lines from earlier rounds'));
 
       await clearPriorActionRequiredReceipt({ repo: r1.repo, branch: 'feat', env: cacheEnv });
       assert.equal(

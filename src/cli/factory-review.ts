@@ -329,6 +329,7 @@ export interface CachedLocalReviewReceiptEntry {
   readonly prDeltaDigest: string;
   readonly isShadow: boolean;
   readonly reviewScopeMode?: ReviewScopeMode;
+  readonly round?: number;
   readonly previousTreeSha?: string;
   readonly receipt: ReviewReceiptV1;
 }
@@ -620,6 +621,7 @@ const cachedLocalReviewReceiptSchema = z
     prDeltaDigest: z.string().regex(LOWER_SHA256_64_RE),
     isShadow: z.boolean(),
     reviewScopeMode: z.enum(['full', 'delta']).optional(),
+    round: z.number().int().min(1).max(MAX_INNER_REVIEW_ROUNDS).optional(),
     previousTreeSha: gitShaSchema.optional(),
     receipt: reviewReceiptV1Schema,
   })
@@ -630,6 +632,7 @@ const cachedLocalReviewReceiptSchema = z
     prDeltaDigest: data.prDeltaDigest,
     isShadow: data.isShadow,
     ...(data.reviewScopeMode === undefined ? {} : { reviewScopeMode: data.reviewScopeMode }),
+    ...(data.round === undefined ? {} : { round: data.round }),
     ...(data.previousTreeSha === undefined ? {} : { previousTreeSha: data.previousTreeSha }),
     receipt: data.receipt,
   }));
@@ -1049,6 +1052,7 @@ export async function writeLocalReceiptCache(params: {
   readonly prDeltaDigest: string;
   readonly isShadow?: boolean;
   readonly reviewScopeMode?: ReviewScopeMode;
+  readonly round?: number;
   readonly previousTreeSha?: string;
   readonly ttlMs?: number;
   readonly nowMs?: number;
@@ -1094,6 +1098,7 @@ export async function writeLocalReceiptCache(params: {
     prDeltaDigest,
     isShadow: false,
     ...(params.reviewScopeMode === undefined ? {} : { reviewScopeMode: params.reviewScopeMode }),
+    ...(params.round === undefined ? {} : { round: params.round }),
     ...(params.previousTreeSha === undefined
       ? {}
       : { previousTreeSha: validateGitSha(params.previousTreeSha, 'previousTreeSha') }),
@@ -1380,6 +1385,15 @@ export async function writePriorActionRequiredReceipt(params: {
       await writePriorReceiptFileAtomic(targetPath, serialized);
     });
   }
+  const passingCachePath = resolveLocalReceiptCachePath({
+    repo: receipt.repo,
+    treeSha: receipt.treeSha,
+    ...(params.env === undefined ? {} : { env: params.env }),
+    ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
+  });
+  await fs.unlink(passingCachePath).catch((): void => {
+    // Missing passing cache entry is expected when no prior pass existed for this tree.
+  });
   return targetPaths;
 }
 
@@ -1553,14 +1567,14 @@ export async function clearPriorActionRequiredReceipt(params: {
       if (expectedTreeSet !== undefined || expectedGenSet !== undefined) {
         const existing = await readSinglePriorReceiptFile(target, normalizedRepo, nowMs);
         if (existing !== null) {
-          const genMatches =
-            expectedGenSet !== undefined &&
-            existing.generationId !== undefined &&
-            expectedGenSet.has(existing.generationId);
-          const treeMatches =
+          if (existing.generationId !== undefined && expectedGenSet !== undefined) {
+            if (!expectedGenSet.has(existing.generationId)) {
+              return;
+            }
+          } else if (
             expectedTreeSet !== undefined &&
-            expectedTreeSet.has(existing.treeSha.toLowerCase());
-          if (!genMatches && !treeMatches) {
+            !expectedTreeSet.has(existing.treeSha.toLowerCase())
+          ) {
             return;
           }
         }
@@ -1874,7 +1888,7 @@ async function resolveDeltaReviewContext(params: {
       fallbackDetail: 'Shadow checkpoint reviews run full diff scope.',
     };
   }
-  if (options.round === 1 && explicitPreviousTreeSha === undefined) {
+  if (options.round === 1) {
     return {
       scopeMode: 'full',
       effectiveRound: 1,
@@ -1986,11 +2000,7 @@ async function resolveDeltaReviewContext(params: {
     };
   }
 
-  if (
-    explicitPreviousTreeSha === undefined &&
-    priorBaseSha !== undefined &&
-    priorBaseSha !== localCtx.baseSha
-  ) {
+  if (priorBaseSha !== undefined && priorBaseSha !== localCtx.baseSha) {
     return {
       scopeMode: 'full',
       effectiveRound: 1,
@@ -3113,7 +3123,7 @@ export function buildGenericCliPrompt(request: ReviewRequest): string {
 
   return [
     `Conduct a read-only code review for ${request.repo} (${request.baseSha}..${request.treeSha}).`,
-    `Round ${request.round} delta-only review (previousTreeSha=${prevTree}; carriedFindings=${request.carriedFindings.length}). Focus strictly on unresolved carried findings and regressions introduced since previousTreeSha. Do NOT cold-review unchanged files or invent new non-blocker style/refactor findings.`,
+    `Round ${request.round} delta-only review (previousTreeSha=${prevTree}; carriedFindings=${request.carriedFindings.length}). Verify ONLY whether each prior blocking finding is resolved and inspect ONLY the incremental diff (${prevTree}..${request.treeSha}) for regressions. Do NOT re-litigate unchanged lines from earlier rounds, cold-review unchanged files, or invent new non-blocker style/refactor findings.`,
     '',
     `### Prior findings to verify resolved (${request.carriedFindings.length})`,
     formatDeltaReviewPriorFindingsSection(request.carriedFindings),
@@ -4150,6 +4160,7 @@ export async function runBmfReviewRun(
   const canUseLocalCache =
     options.fresh !== true &&
     options.full !== true &&
+    deltaCtx.fallbackReason !== 'same_tree_sha' &&
     !localCtx.shadow &&
     !isShadow &&
     round === 1 &&
@@ -4251,7 +4262,9 @@ export async function runBmfReviewRun(
         prDeltaDigest: localCtx.prDeltaDigest,
         touchedPaths: localCtx.touchedPaths,
         touchedBarrierPaths: localCtx.touchedBarrierPaths,
-        round: finalAllowedCachedHit.entry.reviewScopeMode === 'delta' ? 2 : round,
+        round:
+          finalAllowedCachedHit.entry.round ??
+          (finalAllowedCachedHit.entry.reviewScopeMode === 'delta' ? 2 : round),
         ...scopeMeta,
         reviewScopeMode: finalAllowedCachedHit.entry.reviewScopeMode ?? scopeMeta.reviewScopeMode,
         ...(finalAllowedCachedHit.entry.previousTreeSha === undefined
@@ -4358,6 +4371,7 @@ export async function runBmfReviewRun(
         prDeltaDigest: localCtx.prDeltaDigest,
         isShadow: false,
         reviewScopeMode: effectiveScopeMode,
+        round: effectiveRunRound,
         ...(previousTreeSha === undefined ? {} : { previousTreeSha }),
         nowMs: options.nowMs?.() ?? Date.now(),
         env,
