@@ -992,6 +992,14 @@ export function renderReviewRunCard(ui: BmfUi, report: BmfReviewRunReport): void
     ['Repo', colors.bold(report.repo)],
     ['Round', String(report.round)],
     [
+      'Scope',
+      report.reviewScopeMode === 'delta' && report.previousTreeSha !== undefined
+        ? `delta ${colors.dim(`(prev ${report.previousTreeSha.slice(0, 12)}, ${String(report.priorFindingsCount ?? 0)} prior finding(s))`)}`
+        : report.deltaFallbackDetail !== undefined
+          ? `full ${colors.dim(`(${report.deltaFallbackDetail})`)}`
+          : 'full',
+    ],
+    [
       'Tree',
       `${report.treeSha.slice(0, 12)}${report.shadow ? colors.dim(' (shadow)') : ''} ${colors.dim(`(base ${report.baseSha.slice(0, 12)})`)}`,
     ],

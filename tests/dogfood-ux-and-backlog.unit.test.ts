@@ -457,6 +457,21 @@ describe('bmf dogfood UX fixes and backlog CLI', () => {
       fetchFn: mcpFetch,
     });
     assert.deepEqual(res, { ok: true, stage: 'in_review' });
+
+    const doneRes = await advanceFactoryTask({
+      serverUrl: 'https://factory.badmachines.ai',
+      token: 'tok_test',
+      tenantId: 'badmachines',
+      sessionId: 'sess_1',
+      stage: 'done',
+      agentId: 'agent_1',
+      leaseEpoch: 2,
+      evidence: 'codex review passed',
+      reviewSatisfiedBy: 'byo_mcp',
+      fetchFn: mcpFetch,
+    });
+    assert.deepEqual(doneRes, { ok: true, stage: 'in_review' });
+
     assert.deepEqual(capturedToolCalls, [
       {
         action: 'advance',
@@ -465,6 +480,15 @@ describe('bmf dogfood UX fixes and backlog CLI', () => {
         leaseEpoch: 2,
         nextStage: 'in_review',
         verificationEvidence: 'unit tests green',
+      },
+      {
+        action: 'advance',
+        sessionId: 'sess_1',
+        agentId: 'agent_1',
+        leaseEpoch: 2,
+        nextStage: 'done',
+        verificationEvidence: 'codex review passed',
+        reviewSatisfiedBy: 'byo_mcp',
       },
     ]);
   });

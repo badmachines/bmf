@@ -34,6 +34,8 @@ import { runFactoryCli } from '../src/cli/factory-cli.js';
 import {
   buildGenericCliPrompt,
   captureLocalReviewTreeContext,
+  clearPriorActionRequiredReceipt,
+  createLocalReviewerAdapter,
   DEFAULT_LOCAL_REVIEW_ADAPTERS,
   detectAvailableLocalReviewAdapters,
   formatLocalReceiptCacheReuseNote,
@@ -43,6 +45,7 @@ import {
   parseLocalReviewAdapterList,
   readCodexDefaultModelFromConfig,
   readLocalReceiptCache,
+  readPriorActionRequiredReceipt,
   resolveDefaultReviewBaseRef,
   resolveLocalReceiptCachePath,
   runBmfPush,
@@ -50,6 +53,7 @@ import {
   runBmfReviewStatus,
   runBmfReviewSubmit,
   writeLocalReceiptCache,
+  writePriorActionRequiredReceipt,
 } from '../src/cli/factory-review.js';
 import { PermanentFactoryError, TransientFactoryError } from '../src/domain/errors.js';
 import {
@@ -1205,18 +1209,48 @@ describe('bmf review run — server mode & local adapter pool failover', () => {
         PermanentFactoryError,
       );
 
-      // Round 2 without previousTreeSha fails closed
-      await assert.rejects(
-        (): Promise<unknown> =>
-          runBmfReviewRun({
-            cwd: repoDir,
-            baseRef: 'main',
-            mode: 'local',
-            round: 2,
-          }),
-        (err: unknown): boolean =>
-          err instanceof PermanentFactoryError && /previous-tree-sha/i.test(err.message),
-      );
+      // Round 2 without any prior receipt falls back cleanly to full review and explains why.
+      const fallbackReport = await runBmfReviewRun({
+        cwd: repoDir,
+        baseRef: 'main',
+        mode: 'local',
+        round: 2,
+        submit: false,
+        homeDir: tmpDir,
+        env: { PATH: process.env['PATH'] ?? '' },
+        adapters: [
+          {
+            id: 'fallback-test',
+            kind: 'codex',
+            async review(req): Promise<ReviewReceiptV1> {
+              assert.equal(req.round, 1);
+              assert.equal(req.previousTreeSha, undefined);
+              return {
+                schema: REVIEW_RECEIPT_SCHEMA_VERSION,
+                repo: req.repo,
+                baseSha: req.baseSha,
+                headSha: localCtx.headSha,
+                treeSha: req.treeSha,
+                verdict: 'pass',
+                blockingCount: 0,
+                findings: [],
+                summary: 'Fallback full review passed.',
+                checksRun: [],
+                reviewer: {
+                  adapter: 'codex',
+                  model: 'gpt-5.4',
+                  lens: 'local-codex',
+                  sessionId: 'rev_fallback_1',
+                },
+                authorSessionId: 'author_fallback_1',
+              };
+            },
+          },
+        ],
+      });
+      assert.equal(fallbackReport.reviewScopeMode, 'full');
+      assert.equal(fallbackReport.deltaFallbackReason, 'no_prior_receipt');
+      assert.match(fallbackReport.deltaFallbackDetail ?? '', /No prior action_required receipt/);
 
       // Warm up one-time lazy secret-rules.toml regex compilation so the <1s failover
       // assertion measures adapter failover latency rather than cold-start TOML regex parsing
@@ -1362,6 +1396,7 @@ describe('bmf review run — server mode & local adapter pool failover', () => {
         };
 
         const runOut: string[] = [];
+        const runErr: string[] = [];
         const exitCode = await runFactoryCli(
           [
             'review',
@@ -1383,10 +1418,17 @@ describe('bmf review run — server mode & local adapter pool failover', () => {
             writeStdout: (t): void => {
               runOut.push(t);
             },
-            writeStderr: (): void => undefined,
+            writeStderr: (t): void => {
+              runErr.push(t);
+            },
           },
         );
-        assert.equal(exitCode, 0);
+        const dirtyStatus = exitCode === 0 ? '' : await execGit(repoDir, ['status', '--porcelain']);
+        assert.equal(
+          exitCode,
+          0,
+          `Expected exitCode 0, got ${String(exitCode)}; stderr=${runErr.join('')}; stdout=${runOut.join('')}; status=${JSON.stringify(dirtyStatus)}`,
+        );
         assert.equal(submittedCount, 1);
         const parsedRun: unknown = JSON.parse(runOut.join(''));
         assert.ok(
@@ -1811,7 +1853,8 @@ describe('bmf review run — server mode & local adapter pool failover', () => {
         const stat = await fs.stat(schemaPath);
         capturedSchemaMode = stat.mode & 0o777;
         capturedSchemaJson = JSON.parse(await fs.readFile(schemaPath, 'utf8'));
-        capturedPrompt = opts.argv[opts.argv.length - 1];
+        assert.equal(opts.argv[opts.argv.length - 1], '-', 'codex exec must read prompt from stdin');
+        capturedPrompt = opts.stdinText;
 
         if (codexMode === 'fail') {
           return {
@@ -3499,7 +3542,8 @@ describe('bmf review status --local — offline receipt cache & shadow untracked
         assert.equal(postBody?.['async'], true);
         assert.equal(postBody?.['prNumber'], 217);
         assert.equal(postBody?.['previousTreeSha'], '1'.repeat(40));
-        assert.equal(postBody?.['previousHeadSha'], '1'.repeat(40));
+        // Only send previousHeadSha when a real prior commit SHA is known (never copy a tree SHA).
+        assert.equal(postBody?.['previousHeadSha'], undefined);
         assert.equal(postBody?.['prDeltaDigest'], localCtx.prDeltaDigest);
         assert.deepEqual(postBody?.['touchedPaths'], localCtx.touchedPaths);
       } finally {
@@ -3631,6 +3675,308 @@ describe('bmf review status --local — offline receipt cache & shadow untracked
       } finally {
         await server.close();
       }
+    });
+  });
+
+  it('auto-detects delta Round 2+ review from prior action_required receipt, supports --full, and clears on pass', async () => {
+    await withTempDir(async (tmpDir) => {
+      const { repoDir } = await createSampleGitRepo(tmpDir);
+      const cacheEnv = {
+        PATH: process.env['PATH'] ?? '',
+        XDG_CACHE_HOME: path.join(tmpDir, 'cache'),
+      };
+      const priorFinding = {
+        severity: 'high' as const,
+        category: 'correctness',
+        file: 'src/keep.ts',
+        line: 1,
+        problem: 'Unchecked null return on cold path.',
+        consequence: 'Runtime crash on empty input.',
+        remedy: 'Guard null return before dereference.',
+        confidence: 'high' as const,
+      };
+      const r1Ctx = await captureLocalReviewTreeContext({ cwd: repoDir, baseRef: 'main' });
+
+      const r1 = await runBmfReviewRun({
+        cwd: repoDir,
+        baseRef: 'main',
+        mode: 'local',
+        submit: false,
+        fresh: true,
+        env: cacheEnv,
+        adapters: [
+          {
+            id: 'r1-test',
+            kind: 'codex',
+            async review(req): Promise<ReviewReceiptV1> {
+              assert.equal(req.round, 1);
+              return {
+                schema: REVIEW_RECEIPT_SCHEMA_VERSION,
+                repo: req.repo,
+                baseSha: req.baseSha,
+                headSha: r1Ctx.headSha,
+                treeSha: req.treeSha,
+                verdict: 'action_required',
+                blockingCount: 1,
+                findings: [priorFinding],
+                summary: 'Found null dereference.',
+                checksRun: [],
+                reviewer: {
+                  adapter: 'codex',
+                  model: 'gpt-5.4',
+                  lens: 'local-codex',
+                  sessionId: 'rev_r1_delta',
+                },
+                authorSessionId: 'author_delta_1',
+              };
+            },
+          },
+        ],
+      });
+      assert.equal(r1.verdict, 'action_required');
+      assert.equal(r1.reviewScopeMode, 'full');
+
+      await fs.writeFile(path.join(repoDir, 'src', 'keep.ts'), 'export const keep = 42;\n', 'utf8');
+      await runProcess({
+        bin: 'git',
+        argv: ['add', 'src/keep.ts'],
+        cwd: repoDir,
+        env: cacheEnv,
+        timeoutMs: 10_000,
+      });
+      await runProcess({
+        bin: 'git',
+        argv: [
+          '-c',
+          'user.name=Test User',
+          '-c',
+          'user.email=test@example.com',
+          'commit',
+          '-m',
+          'fix null return',
+        ],
+        cwd: repoDir,
+        env: cacheEnv,
+        timeoutMs: 10_000,
+      });
+      const r2Ctx = await captureLocalReviewTreeContext({ cwd: repoDir, baseRef: 'main' });
+
+      // Auto-detect delta Round 2+ review from prior action_required receipt without explicit flags.
+      let autoPrompt = '';
+      const autoDelta = await runBmfReviewRun({
+        cwd: repoDir,
+        baseRef: 'main',
+        mode: 'local',
+        submit: false,
+        fresh: true,
+        env: cacheEnv,
+        adapters: [
+          {
+            id: 'auto-delta',
+            kind: 'codex',
+            async review(req): Promise<ReviewReceiptV1> {
+              assert.equal(req.round, 2);
+              assert.equal(req.previousTreeSha, r1.treeSha);
+              assert.ok((req.incrementalDiff ?? '').includes('export const keep = 42;'));
+              assert.ok((req.touchedPaths ?? []).includes('src/keep.ts'));
+              autoPrompt = buildGenericCliPrompt(req);
+              return {
+                schema: REVIEW_RECEIPT_SCHEMA_VERSION,
+                repo: req.repo,
+                baseSha: req.baseSha,
+                headSha: r2Ctx.headSha,
+                treeSha: req.treeSha,
+                verdict: 'action_required',
+                blockingCount: 1,
+                findings: [priorFinding],
+                summary: 'Still blocking.',
+                checksRun: [],
+                reviewer: {
+                  adapter: 'codex',
+                  model: 'gpt-5.4',
+                  lens: 'local-codex',
+                  sessionId: 'rev_auto_delta',
+                },
+                authorSessionId: 'author_delta_1',
+              };
+            },
+          },
+        ],
+      });
+      assert.equal(autoDelta.reviewScopeMode, 'delta');
+      assert.equal(autoDelta.priorReceiptSource, 'local');
+      assert.ok(autoPrompt.includes('Unchecked null return on cold path.'));
+      assert.ok(autoPrompt.includes('export const keep = 42;'));
+
+      // --full escape hatch forces full review even with prior receipt present.
+      const forcedFull = await runBmfReviewRun({
+        cwd: repoDir,
+        baseRef: 'main',
+        mode: 'local',
+        submit: false,
+        full: true,
+        fresh: true,
+        env: cacheEnv,
+        adapters: [
+          {
+            id: 'full-escape',
+            kind: 'codex',
+            async review(req): Promise<ReviewReceiptV1> {
+              assert.equal(req.round, 1);
+              assert.equal(req.fullReview, true);
+              return {
+                schema: REVIEW_RECEIPT_SCHEMA_VERSION,
+                repo: req.repo,
+                baseSha: req.baseSha,
+                headSha: r2Ctx.headSha,
+                treeSha: req.treeSha,
+                verdict: 'action_required',
+                blockingCount: 1,
+                findings: [priorFinding],
+                summary: 'Still blocking.',
+                checksRun: [],
+                reviewer: {
+                  adapter: 'codex',
+                  model: 'gpt-5.4',
+                  lens: 'local-codex',
+                  sessionId: 'rev_full_escape',
+                },
+                authorSessionId: 'author_delta_1',
+              };
+            },
+          },
+        ],
+      });
+      assert.equal(forcedFull.reviewScopeMode, 'full');
+      assert.equal(forcedFull.deltaFallbackReason, 'forced_full');
+
+      let capturedPrompt = '';
+      const deltaPass = await runBmfReviewRun({
+        cwd: repoDir,
+        baseRef: 'main',
+        mode: 'local',
+        submit: false,
+        fresh: true,
+        previousTreeSha: r1.treeSha,
+        carriedFindings: [priorFinding],
+        env: cacheEnv,
+        adapters: [
+          {
+            id: 'r2-delta',
+            kind: 'codex',
+            async review(req): Promise<ReviewReceiptV1> {
+              assert.equal(req.round, 2);
+              assert.equal(req.previousTreeSha, r1.treeSha);
+              assert.ok((req.incrementalDiff ?? '').includes('export const keep = 42;'));
+              assert.ok((req.touchedPaths ?? []).includes('src/keep.ts'));
+              capturedPrompt = buildGenericCliPrompt(req);
+              return {
+                schema: REVIEW_RECEIPT_SCHEMA_VERSION,
+                repo: req.repo,
+                baseSha: req.baseSha,
+                headSha: r2Ctx.headSha,
+                treeSha: req.treeSha,
+                verdict: 'pass',
+                blockingCount: 0,
+                findings: [],
+                summary: 'Prior finding resolved cleanly.',
+                checksRun: [],
+                reviewer: {
+                  adapter: 'codex',
+                  model: 'gpt-5.4',
+                  lens: 'local-codex',
+                  sessionId: 'rev_r2_pass',
+                },
+                authorSessionId: 'author_delta_1',
+              };
+            },
+          },
+        ],
+      });
+      assert.equal(deltaPass.reviewScopeMode, 'delta');
+      assert.equal(deltaPass.priorFindingsCount, 1);
+      assert.ok(capturedPrompt.includes('Unchecked null return on cold path.'));
+      assert.ok(capturedPrompt.includes('export const keep = 42;'));
+      assert.ok(capturedPrompt.includes('Do NOT re-litigate unchanged lines from earlier rounds'));
+
+      await clearPriorActionRequiredReceipt({ repo: r1.repo, branch: 'feat', env: cacheEnv });
+      assert.equal(
+        await readPriorActionRequiredReceipt({ repo: r1.repo, branch: 'feat', env: cacheEnv }),
+        null,
+      );
+
+      // R1 regression: codex/claude receive large (>150KB) delta prompts via stdinText (no E2BIG).
+      const bigDiff = `+${'x'.repeat(160_000)}\n`;
+      const seenStdin: string[] = [];
+      const seenArgvLens: number[] = [];
+      const bigRunner = async (opts: RunProcessOptions): Promise<RunProcessResult> => {
+        if (opts.stdinText !== undefined) {
+          seenStdin.push(opts.stdinText);
+        }
+        seenArgvLens.push(opts.argv.reduce((acc, arg): number => acc + arg.length, 0));
+        return {
+          exitCode: 0,
+          exitSignal: null,
+          stdout: JSON.stringify({ verdict: 'pass', findings: [], summary: 'ok' }),
+          stderr: '',
+          durationMs: 5,
+        };
+      };
+      for (const kind of ['codex', 'claude', 'agy-lens'] as const) {
+        const adapter = createLocalReviewerAdapter({
+          kind,
+          checkoutDir: repoDir,
+          headSha: r2Ctx.headSha,
+          authorSessionId: 'author_big_1',
+          runner: bigRunner,
+          env: cacheEnv,
+        });
+        await adapter.review({
+          repo: r1.repo,
+          baseSha: r2Ctx.baseSha,
+          treeSha: r2Ctx.treeSha,
+          round: 2,
+          previousTreeSha: r1.treeSha,
+          carriedFindings: [priorFinding],
+          incrementalDiff: bigDiff,
+          touchedPaths: ['src/keep.ts'],
+        });
+      }
+      assert.equal(seenStdin.length, 2);
+      assert.ok((seenStdin[0]?.length ?? 0) > 160_000);
+      assert.ok((seenStdin[1]?.length ?? 0) > 160_000);
+      assert.ok((seenArgvLens[2] ?? Number.MAX_SAFE_INTEGER) < 100_000);
+
+      // R1 regression: conditional clear protects newer tree & PR mismatch isolates branch records.
+      await writePriorActionRequiredReceipt({
+        receipt: { ...r1.receipt, treeSha: 'a'.repeat(40) },
+        round: 1,
+        branch: 'feat',
+        prNumber: 77,
+        touchedPaths: ['src/keep.ts'],
+        env: cacheEnv,
+      });
+      await clearPriorActionRequiredReceipt({
+        repo: r1.repo,
+        branch: 'feat',
+        prNumber: 77,
+        expectedTreeShas: ['b'.repeat(40)],
+        env: cacheEnv,
+      });
+      assert.equal(
+        (await readPriorActionRequiredReceipt({ repo: r1.repo, prNumber: 77, env: cacheEnv }))
+          ?.treeSha,
+        'a'.repeat(40),
+      );
+      assert.equal(
+        await readPriorActionRequiredReceipt({
+          repo: r1.repo,
+          branch: 'feat',
+          prNumber: 88,
+          env: cacheEnv,
+        }),
+        null,
+      );
     });
   });
 });
