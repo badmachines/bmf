@@ -83,6 +83,46 @@ export const sinkDeliveryReceiptSchema = z.strictObject({
 });
 export type SinkDeliveryReceipt = z.infer<typeof sinkDeliveryReceiptSchema>;
 
+export const MODEL_ROUTE_PROVIDERS = ['openrouter', 'openai_compatible_gateway'] as const;
+export type ModelRouteProvider = (typeof MODEL_ROUTE_PROVIDERS)[number];
+export const modelRouteProviderSchema = z.enum(MODEL_ROUTE_PROVIDERS);
+
+export const MODEL_ROUTE_POLICY_STATUSES = [
+  'openrouter_standard',
+  'openrouter_zdr',
+  'openrouter_azure_zdr',
+  'custom_gateway',
+] as const;
+export type ModelRoutePolicyStatus = (typeof MODEL_ROUTE_POLICY_STATUSES)[number];
+export const modelRoutePolicyStatusSchema = z.enum(MODEL_ROUTE_POLICY_STATUSES);
+
+export const resolvedModelRouteSchema = z.strictObject({
+  provider_mode: modelRouteProviderSchema,
+  catalog_model_id: boundedHandoffTextSchema,
+  endpoint_base_url: boundedHandoffTextSchema,
+  pinned_provider: boundedHandoffTextSchema,
+  require_zdr: z.boolean(),
+  policy_status: modelRoutePolicyStatusSchema,
+});
+export type ResolvedModelRoute = z.infer<typeof resolvedModelRouteSchema>;
+
+export const MODEL_VIEW_MODES = ['off', 'observe', 'delta-dedup', 'coverage-guard'] as const;
+export type ModelViewMode = (typeof MODEL_VIEW_MODES)[number];
+export const modelViewModeSchema = z.enum(MODEL_VIEW_MODES);
+
+export const modelViewTelemetrySchema = z.strictObject({
+  mode: modelViewModeSchema,
+  predicted_lcp_tokens_total: z.number().int().nonnegative(),
+  actual_cached_tokens_total: z.number().int().nonnegative(),
+  accidental_prefix_busts: z.number().int().nonnegative(),
+  unexpected_evictions: z.number().int().nonnegative(),
+  duplicate_span_lines_observed: z.number().int().nonnegative(),
+  duplicate_span_lines_suppressed: z.number().int().nonnegative(),
+  unseen_obligations_injected: z.number().int().nonnegative(),
+  unread_citations_rejected: z.number().int().nonnegative(),
+});
+export type ModelViewTelemetry = z.infer<typeof modelViewTelemetrySchema>;
+
 export const agentHeadlessReportSchema = z.strictObject({
   schema_version: z.literal(AGENT_HEADLESS_REVIEW_SCHEMA_VERSION),
   base_sha: gitSha40Schema,
@@ -90,6 +130,9 @@ export const agentHeadlessReportSchema = z.strictObject({
   shadow_mode: z.boolean(),
   review_grant: agentReviewGrantSchema,
   check_conclusion: agentCheckConclusionSchema,
+  model_route: resolvedModelRouteSchema.optional(),
+  model_view_mode: modelViewModeSchema.optional(),
+  model_view_telemetry: modelViewTelemetrySchema.optional(),
   uncertainty: handoffUncertaintySchema,
   sink_receipt: sinkDeliveryReceiptSchema,
 });
@@ -133,6 +176,7 @@ export const factoryHandoffEnvelopeSchema = z
     review_grant: agentReviewGrantSchema,
     shadow_mode: z.boolean(),
     check_conclusion: agentCheckConclusionSchema,
+    model_route: resolvedModelRouteSchema.optional(),
     uncertainty: handoffUncertaintySchema,
     notices: z.array(handoffNoticeRecordSchema).max(MAX_HANDOFF_NOTICES),
   })
