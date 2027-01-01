@@ -134,7 +134,11 @@ export type DeltaReviewFallbackReason =
   | 'explicit_round_1'
   | 'no_prior_receipt'
   | 'same_tree_sha'
-  | 'previous_tree_unreachable';
+  | 'previous_tree_unreachable'
+  | 'server_full_diff'
+  | 'adapter_lacks_delta';
+
+const MAX_AGY_ARG_DIFF_CHARS = 64_000;
 
 export const LOCAL_CLI_REVIEW_ADAPTERS = ['nbx-agent', 'codex', 'claude', 'agy-lens'] as const;
 export type LocalCliReviewAdapterKind = (typeof LOCAL_CLI_REVIEW_ADAPTERS)[number];
@@ -320,6 +324,8 @@ export interface CachedLocalReviewReceiptEntry {
   readonly expiresAt: string;
   readonly prDeltaDigest: string;
   readonly isShadow: boolean;
+  readonly reviewScopeMode?: ReviewScopeMode;
+  readonly previousTreeSha?: string;
   readonly receipt: ReviewReceiptV1;
 }
 
@@ -601,14 +607,27 @@ const codexConfigModelSchema = z.object({
   model: z.string().optional(),
 });
 
-const cachedLocalReviewReceiptSchema = z.strictObject({
-  version: z.literal(1),
-  cachedAt: z.iso.datetime({ offset: true }),
-  expiresAt: z.iso.datetime({ offset: true }),
-  prDeltaDigest: z.string().regex(LOWER_SHA256_64_RE),
-  isShadow: z.boolean(),
-  receipt: reviewReceiptV1Schema,
-});
+const cachedLocalReviewReceiptSchema = z
+  .strictObject({
+    version: z.literal(1),
+    cachedAt: z.iso.datetime({ offset: true }),
+    expiresAt: z.iso.datetime({ offset: true }),
+    prDeltaDigest: z.string().regex(LOWER_SHA256_64_RE),
+    isShadow: z.boolean(),
+    reviewScopeMode: z.enum(['full', 'delta']).optional(),
+    previousTreeSha: gitShaSchema.optional(),
+    receipt: reviewReceiptV1Schema,
+  })
+  .transform((data): CachedLocalReviewReceiptEntry => ({
+    version: data.version,
+    cachedAt: data.cachedAt,
+    expiresAt: data.expiresAt,
+    prDeltaDigest: data.prDeltaDigest,
+    isShadow: data.isShadow,
+    ...(data.reviewScopeMode === undefined ? {} : { reviewScopeMode: data.reviewScopeMode }),
+    ...(data.previousTreeSha === undefined ? {} : { previousTreeSha: data.previousTreeSha }),
+    receipt: data.receipt,
+  }));
 
 const priorActionRequiredReceiptSchema = z
   .strictObject({
@@ -1001,6 +1020,8 @@ export async function writeLocalReceiptCache(params: {
   readonly receipt: ReviewReceiptV1;
   readonly prDeltaDigest: string;
   readonly isShadow?: boolean;
+  readonly reviewScopeMode?: ReviewScopeMode;
+  readonly previousTreeSha?: string;
   readonly ttlMs?: number;
   readonly nowMs?: number;
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -1044,6 +1065,10 @@ export async function writeLocalReceiptCache(params: {
     expiresAt: new Date(nowMs + ttlMs).toISOString(),
     prDeltaDigest,
     isShadow: false,
+    ...(params.reviewScopeMode === undefined ? {} : { reviewScopeMode: params.reviewScopeMode }),
+    ...(params.previousTreeSha === undefined
+      ? {}
+      : { previousTreeSha: validateGitSha(params.previousTreeSha, 'previousTreeSha') }),
     receipt,
   };
   const serialized = `${JSON.stringify(entry, null, 2)}\n`;
@@ -1346,58 +1371,83 @@ export async function readPriorActionRequiredReceipt(params: {
   readonly repo: string;
   readonly branch?: string;
   readonly prNumber?: number;
+  readonly baseSha?: string;
   readonly nowMs?: number;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly homeDir?: string;
 }): Promise<PriorActionRequiredReceiptEntry | null> {
   const normalizedRepo = validateRepoSlug(params.repo, 'repo');
   const nowMs = params.nowMs ?? Date.now();
-  const candidates: string[] = [];
+  const normalizedBaseSha =
+    params.baseSha === undefined ? undefined : validateGitSha(params.baseSha, 'baseSha');
+
+  // Always prefer an exact-PR record when prNumber is known.
   if (params.prNumber !== undefined && Number.isSafeInteger(params.prNumber) && params.prNumber >= 1) {
-    candidates.push(
-      resolvePriorActionRequiredCachePath({
-        repo: normalizedRepo,
-        prNumber: params.prNumber,
-        ...(params.env === undefined ? {} : { env: params.env }),
-        ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
-      }),
-    );
-  }
-  if (params.branch !== undefined && params.branch.trim().length > 0) {
-    candidates.push(
-      resolvePriorActionRequiredCachePath({
-        repo: normalizedRepo,
-        branch: params.branch,
-        ...(params.env === undefined ? {} : { env: params.env }),
-        ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
-      }),
-    );
+    const prPath = resolvePriorActionRequiredCachePath({
+      repo: normalizedRepo,
+      prNumber: params.prNumber,
+      ...(params.env === undefined ? {} : { env: params.env }),
+      ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
+    });
+    const prEntry = await readSinglePriorReceiptFile(prPath, normalizedRepo, nowMs);
+    if (prEntry !== null) {
+      return prEntry;
+    }
   }
 
-  let best: { readonly entry: PriorActionRequiredReceiptEntry; readonly recordedMs: number } | null =
-    null;
-  for (const candidatePath of candidates) {
-    const entry = await readSinglePriorReceiptFile(candidatePath, normalizedRepo, nowMs);
-    if (entry === null) {
-      continue;
-    }
-    const recordedMs = Date.parse(entry.recordedAt);
-    if (best === null || recordedMs > best.recordedMs) {
-      best = { entry, recordedMs };
+  if (params.branch !== undefined && params.branch.trim().length > 0) {
+    const branchPath = resolvePriorActionRequiredCachePath({
+      repo: normalizedRepo,
+      branch: params.branch,
+      ...(params.env === undefined ? {} : { env: params.env }),
+      ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
+    });
+    const branchEntry = await readSinglePriorReceiptFile(branchPath, normalizedRepo, nowMs);
+    if (branchEntry !== null) {
+      // Never reuse a branch record stamped for a different known PR.
+      if (
+        params.prNumber !== undefined &&
+        branchEntry.prNumber !== undefined &&
+        branchEntry.prNumber !== params.prNumber
+      ) {
+        return null;
+      }
+      // If current PR is unknown and branch record belongs to a PR, require baseSha continuity.
+      if (
+        params.prNumber === undefined &&
+        branchEntry.prNumber !== undefined &&
+        normalizedBaseSha !== undefined &&
+        branchEntry.baseSha !== normalizedBaseSha
+      ) {
+        return null;
+      }
+      return branchEntry;
     }
   }
-  return best?.entry ?? null;
+  return null;
 }
 
-/** Clears local prior `action_required` receipt records for `(repo, prNumber)` / `(repo, branch)`. */
+/**
+ * Conditionally clears local prior `action_required` receipt records for `(repo, prNumber)` /
+ * `(repo, branch)`. When `expectedTreeShas` is supplied, only deletes entries matching one of
+ * those trees (or expired entries) so an older concurrent passing review cannot erase a newer
+ * tree's blocking receipt.
+ */
 export async function clearPriorActionRequiredReceipt(params: {
   readonly repo: string;
   readonly branch?: string;
   readonly prNumber?: number;
+  readonly expectedTreeShas?: readonly string[];
+  readonly nowMs?: number;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly homeDir?: string;
 }): Promise<void> {
   const normalizedRepo = validateRepoSlug(params.repo, 'repo');
+  const nowMs = params.nowMs ?? Date.now();
+  const expectedSet =
+    params.expectedTreeShas === undefined
+      ? undefined
+      : new Set(params.expectedTreeShas.map((sha): string => sha.trim().toLowerCase()));
   const targets: string[] = [];
   if (params.prNumber !== undefined && Number.isSafeInteger(params.prNumber) && params.prNumber >= 1) {
     targets.push(
@@ -1420,6 +1470,12 @@ export async function clearPriorActionRequiredReceipt(params: {
     );
   }
   for (const target of targets) {
+    if (expectedSet !== undefined) {
+      const existing = await readSinglePriorReceiptFile(target, normalizedRepo, nowMs);
+      if (existing !== null && !expectedSet.has(existing.treeSha.toLowerCase())) {
+        continue;
+      }
+    }
     await fs.unlink(target).catch((): void => {
       // Missing prior receipt file is expected when clearing after a Round 1 pass.
     });
@@ -1555,8 +1611,7 @@ async function fetchPriorActionRequiredFromServer(params: {
     const url = new URL(`${auth.serverUrl}/v1/reviews`);
     url.searchParams.set('tenantId', auth.tenantId);
     url.searchParams.set('repo', params.localCtx.repo);
-    url.searchParams.set('verdict', 'action_required');
-    url.searchParams.set('limit', '20');
+    url.searchParams.set('limit', '50');
     const response = await fetchFn(url.toString(), {
       method: 'GET',
       headers: withCliTraceparent({
@@ -1660,8 +1715,8 @@ async function resolveDeltaReviewContext(params: {
   if (localCtx.shadow || options.isShadowRun === true) {
     return {
       scopeMode: 'full',
-      effectiveRound: options.round ?? 1,
-      carriedFindings: options.carriedFindings ?? [],
+      effectiveRound: 1,
+      carriedFindings: [],
       touchedPaths: localCtx.touchedPaths,
       fallbackReason: 'shadow_mode',
       fallbackDetail: 'Shadow checkpoint reviews run full diff scope.',
@@ -1692,6 +1747,7 @@ async function resolveDeltaReviewContext(params: {
       repo: localCtx.repo,
       ...(branch === undefined ? {} : { branch }),
       ...(prNumber === undefined ? {} : { prNumber }),
+      baseSha: localCtx.baseSha,
       nowMs,
       env,
       ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
@@ -1781,30 +1837,38 @@ async function resolveDeltaReviewContext(params: {
     };
   }
 
-  const reachable = await isGitTreeReachable({
-    checkoutDir: localCtx.checkoutDir,
-    treeSha: previousTreeSha,
-    runner,
-    env,
-  });
+  const reachable =
+    mode === 'local'
+      ? await isGitTreeReachable({
+          checkoutDir: localCtx.checkoutDir,
+          treeSha: previousTreeSha,
+          runner,
+          env,
+        })
+      : false;
   const effectiveRound =
     options.round !== undefined && options.round >= 2
       ? options.round
       : Math.min(Math.max(2, priorRound + 1), MAX_INNER_REVIEW_ROUNDS);
+
+  if (mode === 'server') {
+    // POST /api/v1/review/prepush requires the full base..tree unifiedDiff to reconstruct the
+    // checkout; report full scope honestly while forwarding previousTreeSha for Round-2 pairing.
+    return {
+      scopeMode: 'full',
+      effectiveRound,
+      previousTreeSha,
+      ...(previousHeadSha === undefined ? {} : { previousHeadSha }),
+      carriedFindings: [],
+      touchedPaths: localCtx.touchedPaths,
+      ...(priorReceiptSource === undefined ? {} : { priorReceiptSource }),
+      fallbackReason: 'server_full_diff',
+      fallbackDetail:
+        'Server review reconstructs base..tree diff; forwarding previousTreeSha for Round-2 memory pairing.',
+    };
+  }
+
   if (!reachable) {
-    if (mode === 'server') {
-      // Server-side review resolves prior staged Round-1 state by (repo, prNumber, previousTreeSha)
-      // even when the prior tree object is not present in the local git object store.
-      return {
-        scopeMode: 'delta',
-        effectiveRound,
-        previousTreeSha,
-        ...(previousHeadSha === undefined ? {} : { previousHeadSha }),
-        carriedFindings,
-        touchedPaths: localCtx.touchedPaths,
-        ...(priorReceiptSource === undefined ? {} : { priorReceiptSource }),
-      };
-    }
     return {
       scopeMode: 'full',
       effectiveRound: 1,
@@ -3038,8 +3102,7 @@ function buildCliInvocationForAdapter(
   request: ReviewRequest,
   explicitModel: string | undefined,
   schemaFilePath?: string,
-): readonly string[] {
-  const prompt = buildGenericCliPrompt(request);
+): { readonly argv: readonly string[]; readonly stdinText?: string } {
   const modelArgs: readonly string[] =
     explicitModel === undefined ? [] : ['--model', explicitModel];
   switch (kind) {
@@ -3049,35 +3112,55 @@ function buildCliInvocationForAdapter(
           "Internal error: 'codex' adapter requires a temporary --output-schema file path",
         );
       }
-      return [
-        'exec',
-        '--sandbox',
-        'read-only',
-        '--output-schema',
-        schemaFilePath,
-        ...modelArgs,
-        prompt,
-      ];
+      const prompt = buildGenericCliPrompt(request);
+      return {
+        argv: [
+          'exec',
+          '--sandbox',
+          'read-only',
+          '--output-schema',
+          schemaFilePath,
+          ...modelArgs,
+          '-',
+        ],
+        stdinText: prompt,
+      };
     }
-    case 'claude':
-      return ['-p', '--output-format', 'json', ...modelArgs, prompt];
+    case 'claude': {
+      const prompt = buildGenericCliPrompt(request);
+      return {
+        argv: ['-p', '--output-format', 'json', ...modelArgs],
+        stdinText: prompt,
+      };
+    }
     case 'agy-lens': {
       if (schemaFilePath === undefined) {
         throw new PermanentFactoryError(
           "Internal error: 'agy-lens' adapter requires a temporary --json-schema file path",
         );
       }
-      return [
-        '--output-format',
-        'json',
-        '--json-schema',
-        schemaFilePath,
-        '--sandbox',
-        '--disable-slash-commands',
-        ...modelArgs,
-        '--print',
-        prompt,
-      ];
+      // agy --print accepts the prompt as an argv string; bound embedded diff well below Linux MAX_ARG_STRLEN (128 KiB).
+      const boundedRequest: ReviewRequest =
+        request.incrementalDiff !== undefined &&
+        request.incrementalDiff.length > MAX_AGY_ARG_DIFF_CHARS
+          ? {
+              ...request,
+              incrementalDiff: `${request.incrementalDiff.slice(0, MAX_AGY_ARG_DIFF_CHARS - 128)}\n... [diff truncated at ${String(MAX_AGY_ARG_DIFF_CHARS)} chars for agy argv limit]\n`,
+            }
+          : request;
+      return {
+        argv: [
+          '--output-format',
+          'json',
+          '--json-schema',
+          schemaFilePath,
+          '--sandbox',
+          '--disable-slash-commands',
+          ...modelArgs,
+          '--print',
+          buildGenericCliPrompt(boundedRequest),
+        ],
+      };
     }
     default: {
       const exhaustive: never = kind;
@@ -3103,6 +3186,7 @@ export function createLocalReviewerAdapter(
     return {
       id: adapterId,
       kind: 'nbx-agent',
+      supportsDeltaReview: false,
       review: async (
         request: ReviewRequest,
         signal?: AbortSignal,
@@ -3214,6 +3298,7 @@ export function createLocalReviewerAdapter(
   return {
     id: adapterId,
     kind: nonNbxKind,
+    supportsDeltaReview: true,
     review: async (
       request: ReviewRequest,
       signal?: AbortSignal,
@@ -3221,7 +3306,7 @@ export function createLocalReviewerAdapter(
       const executeWithOptionalSchema = async (
         schemaFilePath?: string,
       ): Promise<RunProcessResult> => {
-        const argv = buildCliInvocationForAdapter(
+        const invocation = buildCliInvocationForAdapter(
           nonNbxKind,
           request,
           explicitModel,
@@ -3230,10 +3315,11 @@ export function createLocalReviewerAdapter(
         try {
           return await runner({
             bin,
-            argv,
+            argv: invocation.argv,
             cwd: options.checkoutDir,
             env: buildScrubbedEnv(sourceEnv, LOCAL_REVIEW_ALLOW_ENV_KEYS),
             timeoutMs,
+            ...(invocation.stdinText === undefined ? {} : { stdinText: invocation.stdinText }),
             ...(signal === undefined ? {} : { signal }),
           });
         } catch (err) {
@@ -3647,10 +3733,9 @@ export async function runBmfReviewRun(
         ...(!isShadow && deltaCtx.previousHeadSha !== undefined
           ? { previousHeadSha: deltaCtx.previousHeadSha }
           : {}),
-        ...(deltaCtx.carriedFindings.length > 0
-          ? { priorBlockingFindings: deltaCtx.carriedFindings }
+        ...(options.force === true || options.fresh === true || options.full === true
+          ? { force: true }
           : {}),
-        ...(options.force === true || options.fresh === true ? { force: true } : {}),
       }),
     });
     const rawBody = await response.text();
@@ -3826,6 +3911,11 @@ export async function runBmfReviewRun(
           repo: localCtx.repo,
           ...(branch === undefined ? {} : { branch }),
           ...(prNumber === undefined ? {} : { prNumber }),
+          expectedTreeShas: [
+            localCtx.treeSha,
+            ...(previousTreeSha === undefined ? [] : [previousTreeSha]),
+          ],
+          nowMs,
           env,
           ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
         });
@@ -3864,6 +3954,7 @@ export async function runBmfReviewRun(
 
   const canUseLocalCache =
     options.fresh !== true &&
+    options.full !== true &&
     !localCtx.shadow &&
     !isShadow &&
     round === 1 &&
@@ -3922,7 +4013,9 @@ export async function runBmfReviewRun(
           receipt: cachedReceipt,
           localContext: submitLocalContext,
           ...(prNumber === undefined ? {} : { prNumber }),
-          ...(previousTreeSha === undefined ? {} : { previousTreeSha }),
+          ...(allowedCachedHit.entry.previousTreeSha === undefined
+            ? {}
+            : { previousTreeSha: allowedCachedHit.entry.previousTreeSha }),
           ...(options.allowDirty === undefined ? {} : { allowDirty: options.allowDirty }),
           ...(options.isShadowRun === undefined ? {} : { isShadowRun: options.isShadowRun }),
         });
@@ -3961,6 +4054,10 @@ export async function runBmfReviewRun(
         touchedBarrierPaths: localCtx.touchedBarrierPaths,
         round,
         ...scopeMeta,
+        reviewScopeMode: allowedCachedHit.entry.reviewScopeMode ?? scopeMeta.reviewScopeMode,
+        ...(allowedCachedHit.entry.previousTreeSha === undefined
+          ? {}
+          : { previousTreeSha: allowedCachedHit.entry.previousTreeSha }),
         verdict: cachedReceipt.verdict,
         blockingCount: cachedReceipt.blockingCount,
         heldCount: 0,
@@ -3982,7 +4079,7 @@ export async function runBmfReviewRun(
     (detectedLocalAdapters !== undefined && detectedLocalAdapters.length > 0
       ? detectedLocalAdapters
       : DEFAULT_LOCAL_REVIEW_ADAPTERS);
-  const adapters: readonly ReviewerAdapter[] =
+  const allAdapters: readonly ReviewerAdapter[] =
     options.adapters ??
     adapterNames.map(
       (kind): ReviewerAdapter =>
@@ -3999,17 +4096,50 @@ export async function runBmfReviewRun(
         }),
     );
 
+  // Filter to delta-capable adapters when running delta scope. If the caller explicitly pinned
+  // only non-delta adapters (e.g. --adapter nbx-agent), downgrade honestly to full scope so we
+  // never apply Round 2+ escalation caps to a full-diff scan.
+  const deltaCapableAdapters = allAdapters.filter(
+    (adapter): boolean => adapter.supportsDeltaReview !== false,
+  );
+  const effectiveDeltaDowngraded =
+    deltaCtx.scopeMode === 'delta' && deltaCapableAdapters.length === 0;
+  const adapters: readonly ReviewerAdapter[] =
+    deltaCtx.scopeMode === 'delta' && deltaCapableAdapters.length > 0
+      ? deltaCapableAdapters
+      : allAdapters;
+  const effectiveScopeMode: ReviewScopeMode = effectiveDeltaDowngraded
+    ? 'full'
+    : deltaCtx.scopeMode;
+  const effectiveRunRound = effectiveDeltaDowngraded ? 1 : round;
+  const effectiveScopeMeta = effectiveDeltaDowngraded
+    ? {
+        reviewScopeMode: 'full' as const,
+        ...(previousTreeSha === undefined ? {} : { previousTreeSha }),
+        ...(deltaCtx.previousHeadSha === undefined
+          ? {}
+          : { previousHeadSha: deltaCtx.previousHeadSha }),
+        ...(deltaCtx.priorReceiptSource === undefined
+          ? {}
+          : { priorReceiptSource: deltaCtx.priorReceiptSource }),
+        deltaFallbackReason: 'adapter_lacks_delta' as const,
+        deltaFallbackDetail: `Selected adapter(s) (${adapters.map((a): string => a.id).join(', ')}) do not support incremental delta prompts; running full review.`,
+      }
+    : scopeMeta;
+
   const reviewRequest: ReviewRequest = {
     repo: localCtx.repo,
     baseSha: localCtx.baseSha,
     treeSha: localCtx.treeSha,
-    round,
-    carriedFindings: deltaCtx.carriedFindings,
-    ...(previousTreeSha === undefined ? {} : { previousTreeSha }),
-    ...(deltaCtx.incrementalDiff === undefined
-      ? {}
-      : { incrementalDiff: deltaCtx.incrementalDiff }),
-    ...(deltaCtx.scopeMode === 'delta' ? { touchedPaths: deltaCtx.touchedPaths } : {}),
+    round: effectiveRunRound,
+    carriedFindings: effectiveScopeMode === 'delta' ? deltaCtx.carriedFindings : [],
+    ...(effectiveScopeMode === 'delta' && previousTreeSha !== undefined
+      ? { previousTreeSha }
+      : {}),
+    ...(effectiveScopeMode === 'delta' && deltaCtx.incrementalDiff !== undefined
+      ? { incrementalDiff: deltaCtx.incrementalDiff }
+      : {}),
+    ...(effectiveScopeMode === 'delta' ? { touchedPaths: deltaCtx.touchedPaths } : {}),
     ...(options.full === true ? { fullReview: true } : {}),
   };
 
@@ -4030,6 +4160,8 @@ export async function runBmfReviewRun(
         receipt: poolResult.receipt,
         prDeltaDigest: localCtx.prDeltaDigest,
         isShadow: false,
+        reviewScopeMode: effectiveScopeMode,
+        ...(previousTreeSha === undefined ? {} : { previousTreeSha }),
         nowMs: options.nowMs?.() ?? Date.now(),
         env,
         ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
@@ -4038,13 +4170,18 @@ export async function runBmfReviewRun(
         repo: localCtx.repo,
         ...(branch === undefined ? {} : { branch }),
         ...(prNumber === undefined ? {} : { prNumber }),
+        expectedTreeShas: [
+          localCtx.treeSha,
+          ...(previousTreeSha === undefined ? [] : [previousTreeSha]),
+        ],
+        nowMs,
         env,
         ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
       });
     } else if (poolResult.verdict === 'action_required' && poolResult.blockingCount > 0) {
       await writePriorActionRequiredReceipt({
         receipt: poolResult.receipt,
-        round,
+        round: effectiveRunRound,
         ...(branch === undefined ? {} : { branch }),
         ...(prNumber === undefined ? {} : { prNumber }),
         touchedPaths: localCtx.touchedPaths,
@@ -4125,8 +4262,8 @@ export async function runBmfReviewRun(
     prDeltaDigest: localCtx.prDeltaDigest,
     touchedPaths: localCtx.touchedPaths,
     touchedBarrierPaths: localCtx.touchedBarrierPaths,
-    round,
-    ...scopeMeta,
+    round: effectiveRunRound,
+    ...effectiveScopeMeta,
     verdict: poolResult.verdict,
     blockingCount: poolResult.blockingCount,
     heldCount: poolResult.heldCount,
@@ -4281,6 +4418,9 @@ export async function runBmfPush(options: BmfPushOptions = {}): Promise<BmfPushR
       cwd,
       receipt: review.receipt,
       localContext: submitLocalContext,
+      ...(review.previousTreeSha === undefined
+        ? {}
+        : { previousTreeSha: review.previousTreeSha }),
     });
     if (submission.verdict !== 'pass' || submission.blockingCount > 0) {
       throw new PermanentFactoryError(

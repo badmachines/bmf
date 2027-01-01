@@ -283,6 +283,7 @@ export interface ReviewReceiptV1 {
 export interface ReviewerAdapter {
   readonly id: string;
   readonly kind: ReviewAdapterKind;
+  readonly supportsDeltaReview?: boolean;
   review(request: ReviewRequest, signal?: AbortSignal): Promise<ReviewReceiptV1>;
 }
 
@@ -3108,48 +3109,36 @@ export interface SelectPriorActionRequiredParams {
 export interface SelectedPriorActionRequired {
   readonly candidate: PriorActionRequiredCandidate;
   readonly blockingFindings: readonly ReviewFinding[];
-  readonly matchReason: 'pr_number' | 'base_and_paths';
-}
-
-function hasOverlappingNormalizedPaths(
-  left: readonly string[],
-  right: readonly string[],
-): boolean {
-  if (left.length === 0 || right.length === 0) {
-    return false;
-  }
-  const leftSet = new Set(left.map((entry): string => normalizeRepoPath(entry)));
-  for (const entry of right) {
-    if (leftSet.has(normalizeRepoPath(entry))) {
-      return true;
-    }
-  }
-  return false;
+  readonly matchReason: 'pr_number';
 }
 
 /**
- * Selects the latest valid prior `action_required` attestation matching the current branch or PR
- * for a delta Round 2+ review. Rejects shadow, expired, same-tree, cross-repo, cross-PR, and
- * non-overlapping disjoint-branch candidates so unrelated PRs never cross-contaminate.
+ * Selects the latest valid prior `action_required` attestation authoritatively linked to
+ * `params.prNumber`. Rejects shadow, expired, same-tree, cross-repo, and unlinked candidates
+ * so disjoint PRs can never cross-contaminate, and returns `undefined` if a newer `pass`
+ * attestation supersedes the earlier `action_required` review for that PR.
  */
 export function selectPriorActionRequiredAttestation(
   params: SelectPriorActionRequiredParams,
 ): SelectedPriorActionRequired | undefined {
+  if (params.prNumber === undefined) {
+    return undefined;
+  }
   const normalizedRepo = params.repo.trim().toLowerCase();
-  const normalizedBaseSha = params.baseSha.trim().toLowerCase();
   const normalizedCurrentTreeSha = params.currentTreeSha.trim().toLowerCase();
 
-  let bestPrMatch: { readonly item: SelectedPriorActionRequired; readonly issuedMs: number } | undefined;
-  let bestBaseMatch: { readonly item: SelectedPriorActionRequired; readonly issuedMs: number } | undefined;
+  let latestForPr:
+    | {
+        readonly candidate: PriorActionRequiredCandidate;
+        readonly issuedMs: number;
+      }
+    | undefined;
 
   for (const candidate of params.candidates) {
-    if (candidate.isShadow || candidate.verdict !== 'action_required') {
+    if (candidate.isShadow) {
       continue;
     }
     if (candidate.repo.trim().toLowerCase() !== normalizedRepo) {
-      continue;
-    }
-    if (candidate.treeSha.trim().toLowerCase() === normalizedCurrentTreeSha) {
       continue;
     }
     const expiresMs = Date.parse(candidate.expiresAt);
@@ -3157,46 +3146,33 @@ export function selectPriorActionRequiredAttestation(
     if (!Number.isFinite(expiresMs) || !Number.isFinite(issuedMs) || expiresMs <= params.nowMs) {
       continue;
     }
-    const blockingFindings = candidate.findings.filter((finding): boolean =>
-      BLOCKING_SEVERITIES.has(finding.severity),
-    );
-    if (blockingFindings.length === 0) {
-      continue;
-    }
 
     const linkedPr = params.linkedPrNumbersByCacheKey?.get(candidate.cacheKey);
-    if (params.prNumber !== undefined && linkedPr !== undefined) {
-      if (linkedPr === params.prNumber) {
-        if (bestPrMatch === undefined || issuedMs > bestPrMatch.issuedMs) {
-          bestPrMatch = {
-            item: { candidate, blockingFindings, matchReason: 'pr_number' },
-            issuedMs,
-          };
-        }
-      }
-      // Explicitly linked to a different PR — never reuse it.
+    if (linkedPr !== params.prNumber) {
       continue;
     }
-
-    if (candidate.baseSha.trim().toLowerCase() !== normalizedBaseSha) {
-      continue;
-    }
-    const candidatePaths =
-      candidate.touchedPaths !== undefined && candidate.touchedPaths.length > 0
-        ? candidate.touchedPaths
-        : blockingFindings.map((finding): string => finding.file);
-    if (!hasOverlappingNormalizedPaths(params.currentTouchedPaths, candidatePaths)) {
-      continue;
-    }
-    if (bestBaseMatch === undefined || issuedMs > bestBaseMatch.issuedMs) {
-      bestBaseMatch = {
-        item: { candidate, blockingFindings, matchReason: 'base_and_paths' },
-        issuedMs,
-      };
+    if (latestForPr === undefined || issuedMs > latestForPr.issuedMs) {
+      latestForPr = { candidate, issuedMs };
     }
   }
 
-  return bestPrMatch?.item ?? bestBaseMatch?.item;
+  if (latestForPr === undefined || latestForPr.candidate.verdict !== 'action_required') {
+    return undefined;
+  }
+  if (latestForPr.candidate.treeSha.trim().toLowerCase() === normalizedCurrentTreeSha) {
+    return undefined;
+  }
+  const blockingFindings = latestForPr.candidate.findings.filter((finding): boolean =>
+    BLOCKING_SEVERITIES.has(finding.severity),
+  );
+  if (blockingFindings.length === 0) {
+    return undefined;
+  }
+  return {
+    candidate: latestForPr.candidate,
+    blockingFindings,
+    matchReason: 'pr_number',
+  };
 }
 
 /** Formats exact prior blocking findings into a numbered list for delta Round 2+ review prompts. */

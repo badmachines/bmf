@@ -35,6 +35,7 @@ import {
   buildGenericCliPrompt,
   captureLocalReviewTreeContext,
   clearPriorActionRequiredReceipt,
+  createLocalReviewerAdapter,
   DEFAULT_LOCAL_REVIEW_ADAPTERS,
   detectAvailableLocalReviewAdapters,
   formatLocalReceiptCacheReuseNote,
@@ -52,6 +53,7 @@ import {
   runBmfReviewStatus,
   runBmfReviewSubmit,
   writeLocalReceiptCache,
+  writePriorActionRequiredReceipt,
 } from '../src/cli/factory-review.js';
 import { PermanentFactoryError, TransientFactoryError } from '../src/domain/errors.js';
 import {
@@ -1843,7 +1845,8 @@ describe('bmf review run — server mode & local adapter pool failover', () => {
         const stat = await fs.stat(schemaPath);
         capturedSchemaMode = stat.mode & 0o777;
         capturedSchemaJson = JSON.parse(await fs.readFile(schemaPath, 'utf8'));
-        capturedPrompt = opts.argv[opts.argv.length - 1];
+        assert.equal(opts.argv[opts.argv.length - 1], '-', 'codex exec must read prompt from stdin');
+        capturedPrompt = opts.stdinText;
 
         if (codexMode === 'fail') {
           return {
@@ -3891,6 +3894,79 @@ describe('bmf review status --local — offline receipt cache & shadow untracked
       await clearPriorActionRequiredReceipt({ repo: r1.repo, branch: 'feat', env: cacheEnv });
       assert.equal(
         await readPriorActionRequiredReceipt({ repo: r1.repo, branch: 'feat', env: cacheEnv }),
+        null,
+      );
+
+      // R1 regression: codex/claude receive large (>150KB) delta prompts via stdinText (no E2BIG).
+      const bigDiff = `+${'x'.repeat(160_000)}\n`;
+      const seenStdin: string[] = [];
+      const seenArgvLens: number[] = [];
+      const bigRunner = async (opts: RunProcessOptions): Promise<RunProcessResult> => {
+        if (opts.stdinText !== undefined) {
+          seenStdin.push(opts.stdinText);
+        }
+        seenArgvLens.push(opts.argv.reduce((acc, arg): number => acc + arg.length, 0));
+        return {
+          exitCode: 0,
+          exitSignal: null,
+          stdout: JSON.stringify({ verdict: 'pass', findings: [], summary: 'ok' }),
+          stderr: '',
+          durationMs: 5,
+        };
+      };
+      for (const kind of ['codex', 'claude', 'agy-lens'] as const) {
+        const adapter = createLocalReviewerAdapter({
+          kind,
+          checkoutDir: repoDir,
+          headSha: r2Ctx.headSha,
+          authorSessionId: 'author_big_1',
+          runner: bigRunner,
+          env: cacheEnv,
+        });
+        await adapter.review({
+          repo: r1.repo,
+          baseSha: r2Ctx.baseSha,
+          treeSha: r2Ctx.treeSha,
+          round: 2,
+          previousTreeSha: r1.treeSha,
+          carriedFindings: [priorFinding],
+          incrementalDiff: bigDiff,
+          touchedPaths: ['src/keep.ts'],
+        });
+      }
+      assert.equal(seenStdin.length, 2);
+      assert.ok((seenStdin[0]?.length ?? 0) > 160_000);
+      assert.ok((seenStdin[1]?.length ?? 0) > 160_000);
+      assert.ok((seenArgvLens[2] ?? Number.MAX_SAFE_INTEGER) < 100_000);
+
+      // R1 regression: conditional clear protects newer tree & PR mismatch isolates branch records.
+      await writePriorActionRequiredReceipt({
+        receipt: { ...r1.receipt, treeSha: 'a'.repeat(40) },
+        round: 1,
+        branch: 'feat',
+        prNumber: 77,
+        touchedPaths: ['src/keep.ts'],
+        env: cacheEnv,
+      });
+      await clearPriorActionRequiredReceipt({
+        repo: r1.repo,
+        branch: 'feat',
+        prNumber: 77,
+        expectedTreeShas: ['b'.repeat(40)],
+        env: cacheEnv,
+      });
+      assert.equal(
+        (await readPriorActionRequiredReceipt({ repo: r1.repo, prNumber: 77, env: cacheEnv }))
+          ?.treeSha,
+        'a'.repeat(40),
+      );
+      assert.equal(
+        await readPriorActionRequiredReceipt({
+          repo: r1.repo,
+          branch: 'feat',
+          prNumber: 88,
+          env: cacheEnv,
+        }),
         null,
       );
     });
