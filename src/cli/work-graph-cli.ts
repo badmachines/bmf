@@ -53,6 +53,10 @@ import type {
   ListFactoryBacklogReport,
 } from './factory-backlog.js';
 
+/** Allowed values for `reviewSatisfiedBy` on Factory MCP `task(action='advance')`. */
+export const REVIEW_SATISFIED_BY_VALUES = ['native_code_review', 'byo_mcp', 'human'] as const;
+export type ReviewSatisfiedBy = (typeof REVIEW_SATISFIED_BY_VALUES)[number];
+
 export type WorkGraphPortResolver = (provider: string) => WorkGraphPort;
 
 /** Options controlling git remote `origin` repository auto-detection for CLI commands. */
@@ -143,6 +147,7 @@ export interface TasksCliIo extends ResolveCliRepoOptions {
     readonly agentId: string;
     readonly leaseEpoch: number;
     readonly evidence?: string;
+    readonly reviewSatisfiedBy?: ReviewSatisfiedBy;
     readonly tenantId?: string;
   }) => Promise<unknown>;
   readonly renderBacklog?: (report: ListFactoryBacklogReport) => void;
@@ -766,6 +771,15 @@ export function createTasksCommand(io: TasksCliIo): CliCommand<'tasks'> {
         Flag.withDescription('Optional verification evidence summary'),
         Flag.optional,
       ),
+      reviewSatisfiedBy: Flag.Literals(
+        'review-satisfied-by',
+        REVIEW_SATISFIED_BY_VALUES,
+      ).pipe(
+        Flag.withDescription(
+          'How mandatory code-review gate was satisfied when advancing to done (native_code_review, byo_mcp, human)',
+        ),
+        Flag.optional,
+      ),
       tenant: nonEmptyStringFlag('tenant').pipe(
         Flag.withDescription('Explicit Factory tenant ID override'),
         Flag.optional,
@@ -778,6 +792,7 @@ export function createTasksCommand(io: TasksCliIo): CliCommand<'tasks'> {
           throw new PermanentFactoryError('Factory advance command is not configured');
         }
         const evidence = optionToUndefined(parsed.evidence);
+        const reviewSatisfiedBy = optionToUndefined(parsed.reviewSatisfiedBy);
         const tenantId = optionToUndefined(parsed.tenant);
         const payload = await io.advanceTask({
           sessionId: parsed.sessionId,
@@ -785,6 +800,7 @@ export function createTasksCommand(io: TasksCliIo): CliCommand<'tasks'> {
           agentId: parsed.agentId,
           leaseEpoch: parsed.leaseEpoch,
           ...(evidence === undefined ? {} : { evidence }),
+          ...(reviewSatisfiedBy === undefined ? {} : { reviewSatisfiedBy }),
           ...(tenantId === undefined ? {} : { tenantId }),
         });
         if (parsed.json) {

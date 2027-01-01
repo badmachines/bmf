@@ -21,7 +21,12 @@ import {
   formatBmfHttpError,
   resolveBmfApiAuth,
 } from './factory-platform.js';
-import { resolveCliRepoSlug, type ResolveCliRepoOptions } from './work-graph-cli.js';
+import {
+  resolveCliRepoSlug,
+  type ResolveCliRepoOptions,
+  type ReviewSatisfiedBy,
+} from './work-graph-cli.js';
+export { REVIEW_SATISFIED_BY_VALUES, type ReviewSatisfiedBy } from './work-graph-cli.js';
 
 const DEFAULT_BACKLOG_LIMIT = 50;
 const MAX_BACKLOG_LIMIT = 200;
@@ -127,6 +132,7 @@ export interface AdvanceFactoryTaskOptions extends FactoryBacklogBaseOptions {
   readonly agentId: string;
   readonly leaseEpoch: number;
   readonly evidence?: string;
+  readonly reviewSatisfiedBy?: ReviewSatisfiedBy;
 }
 
 function buildAuthHeaders(
@@ -413,6 +419,9 @@ export async function advanceFactoryTask(
       leaseEpoch: options.leaseEpoch,
       nextStage: stage,
       ...(options.evidence === undefined ? {} : { verificationEvidence: options.evidence }),
+      ...(options.reviewSatisfiedBy === undefined
+        ? {}
+        : { reviewSatisfiedBy: options.reviewSatisfiedBy }),
     },
     "task(action='advance')",
   );

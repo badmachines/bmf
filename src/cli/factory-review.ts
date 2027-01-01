@@ -55,9 +55,11 @@ import { normalizeRepoPath } from '../domain/path-policy.js';
 import {
   computePrDeltaDigest,
   countPrepushBlockingFindings,
+  formatDeltaReviewPriorFindingsSection,
   formatPrepushFixBrief,
   hasControlBytes,
   isFailoverEligibleAdapterError,
+  MAX_DELTA_REVIEW_DIFF_CHARS,
   MAX_INNER_REVIEW_ROUNDS,
   PREPUSH_VERDICT_OUTCOMES,
   prepushAttestationSourceSchema,
@@ -70,6 +72,7 @@ import {
   reviewReceiptReviewerSchema,
   reviewReceiptV1Schema,
   runReviewerAdapterPool,
+  selectPriorActionRequiredAttestation,
   touchesHighRiskBarrierPath,
   type PrDeltaDigestEntry,
   type PrepushAttestationSource,
@@ -114,8 +117,24 @@ import { fetchTenantRegisteredScope } from './factory-ingest.js';
 export const DEFAULT_REVIEW_BASE_REF = 'origin/main';
 export const MAX_REVIEW_RECEIPT_BYTES = 4 * 1024 * 1024;
 export const LOCAL_RECEIPT_CACHE_TTL_MS = 30 * 60 * 1_000;
+export const PRIOR_ACTION_REQUIRED_TTL_MS = 14 * 24 * 60 * 60 * 1_000;
 export const REVIEW_RUN_MODES = ['server', 'local'] as const;
 export type ReviewRunMode = (typeof REVIEW_RUN_MODES)[number];
+
+/** Scope mode selected for a review execution (`full` PR diff vs `delta` Round 2+ fix diff). */
+export type ReviewScopeMode = 'full' | 'delta';
+
+/** Source from which a prior `action_required` receipt was resolved for delta review. */
+export type PriorReceiptSource = 'explicit' | 'local' | 'server';
+
+/** Explicit reason explaining why a review ran with full diff scope instead of delta Round 2+. */
+export type DeltaReviewFallbackReason =
+  | 'forced_full'
+  | 'shadow_mode'
+  | 'explicit_round_1'
+  | 'no_prior_receipt'
+  | 'same_tree_sha'
+  | 'previous_tree_unreachable';
 
 export const LOCAL_CLI_REVIEW_ADAPTERS = ['nbx-agent', 'codex', 'claude', 'agy-lens'] as const;
 export type LocalCliReviewAdapterKind = (typeof LOCAL_CLI_REVIEW_ADAPTERS)[number];
@@ -304,6 +323,22 @@ export interface CachedLocalReviewReceiptEntry {
   readonly receipt: ReviewReceiptV1;
 }
 
+/** Validated on-disk record of a prior `action_required` receipt for delta Round 2+ reviews. */
+export interface PriorActionRequiredReceiptEntry {
+  readonly version: 1;
+  readonly recordedAt: string;
+  readonly expiresAt: string;
+  readonly repo: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly treeSha: string;
+  readonly round: number;
+  readonly branch?: string;
+  readonly prNumber?: number;
+  readonly touchedPaths: readonly string[];
+  readonly receipt: ReviewReceiptV1;
+}
+
 /** Options for `runBmfReviewRun`. */
 export interface BmfReviewRunOptions extends FactoryAuthOptions {
   readonly cwd?: string;
@@ -314,6 +349,7 @@ export interface BmfReviewRunOptions extends FactoryAuthOptions {
   readonly prNumber?: number;
   readonly previousTreeSha?: string;
   readonly carriedFindings?: readonly ReviewFinding[];
+  readonly full?: boolean;
   readonly shadow?: boolean;
   readonly allowDirty?: boolean;
   readonly isShadowRun?: boolean;
@@ -389,6 +425,13 @@ export interface BmfReviewRunReport {
   readonly touchedPaths: readonly string[];
   readonly touchedBarrierPaths: readonly string[];
   readonly round: number;
+  readonly reviewScopeMode: ReviewScopeMode;
+  readonly previousTreeSha?: string;
+  readonly previousHeadSha?: string;
+  readonly priorFindingsCount?: number;
+  readonly priorReceiptSource?: PriorReceiptSource;
+  readonly deltaFallbackReason?: DeltaReviewFallbackReason;
+  readonly deltaFallbackDetail?: string;
   readonly verdict: PrepushVerdictOutcome;
   readonly blockingCount: number;
   readonly heldCount: number;
@@ -565,6 +608,64 @@ const cachedLocalReviewReceiptSchema = z.strictObject({
   prDeltaDigest: z.string().regex(LOWER_SHA256_64_RE),
   isShadow: z.boolean(),
   receipt: reviewReceiptV1Schema,
+});
+
+const priorActionRequiredReceiptSchema = z
+  .strictObject({
+    version: z.literal(1),
+    recordedAt: z.iso.datetime({ offset: true }),
+    expiresAt: z.iso.datetime({ offset: true }),
+    repo: repoSlugSchema.transform((v): string => v.toLowerCase()),
+    baseSha: gitShaSchema,
+    headSha: gitShaSchema,
+    treeSha: gitShaSchema,
+    round: z.number().int().min(1).max(MAX_INNER_REVIEW_ROUNDS),
+    branch: z.string().min(1).max(256).optional(),
+    prNumber: z.number().int().min(1).optional(),
+    touchedPaths: z.array(z.string().min(1).max(1_024)).max(4_096),
+    receipt: reviewReceiptV1Schema,
+  })
+  .transform((data): PriorActionRequiredReceiptEntry => ({
+    version: data.version,
+    recordedAt: data.recordedAt,
+    expiresAt: data.expiresAt,
+    repo: data.repo,
+    baseSha: data.baseSha,
+    headSha: data.headSha,
+    treeSha: data.treeSha,
+    round: data.round,
+    ...(data.branch === undefined ? {} : { branch: data.branch }),
+    ...(data.prNumber === undefined ? {} : { prNumber: data.prNumber }),
+    touchedPaths: data.touchedPaths,
+    receipt: data.receipt,
+  }));
+
+const serverReviewsListResponseSchema = z.object({
+  ok: z.literal(true),
+  attestations: z.array(
+    z.object({
+      cacheKey: z.string().min(1),
+      repo: z.string().min(1),
+      baseSha: gitShaSchema,
+      treeSha: gitShaSchema,
+      verdict: prepushVerdictOutcomeSchema,
+      blockingCount: z.number().int().min(0),
+      findings: z.array(prepushReviewFindingSchema),
+      touchedPaths: z.array(z.string()).default([]),
+      issuedAt: z.iso.datetime({ offset: true }),
+      expiresAt: z.iso.datetime({ offset: true }),
+      isShadow: z.boolean(),
+    }),
+  ),
+  admissionDecisions: z
+    .array(
+      z.object({
+        cacheKey: z.string().nullable().optional(),
+        prNumber: z.number().int().min(1).nullable().optional(),
+        headSha: z.string().nullable().optional(),
+      }),
+    )
+    .default([]),
 });
 
 function formatZodValidationIssues(error: z.ZodError, maxIssues = 6): string {
@@ -1051,6 +1152,688 @@ export async function readLocalReceiptCache(params: {
   }
 
   return { cachePath, entry };
+}
+
+/**
+ * Resolves the local prior `action_required` receipt path scoped to `(repo, prNumber)` or
+ * `(repo, branch)`. Kept strictly distinct from passing receipt cache entries.
+ */
+export function resolvePriorActionRequiredCachePath(params: {
+  readonly repo: string;
+  readonly branch?: string;
+  readonly prNumber?: number;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly homeDir?: string;
+}): string {
+  const normalizedRepo = validateRepoSlug(params.repo, 'repo');
+  const repoHash = crypto.createHash('sha256').update(normalizedRepo, 'utf8').digest('hex');
+  const dir = resolveLocalReceiptCacheDir(params.env, params.homeDir);
+  if (params.prNumber !== undefined && Number.isSafeInteger(params.prNumber) && params.prNumber >= 1) {
+    return path.join(dir, `prior-${repoHash}-pr-${String(params.prNumber)}.json`);
+  }
+  const branchName = params.branch?.trim();
+  if (branchName !== undefined && branchName.length > 0 && !hasControlBytes(branchName)) {
+    const branchHash = crypto.createHash('sha256').update(branchName, 'utf8').digest('hex').slice(0, 24);
+    return path.join(dir, `prior-${repoHash}-branch-${branchHash}.json`);
+  }
+  throw new PermanentFactoryError(
+    'Cannot resolve prior action_required receipt path without branch or prNumber',
+  );
+}
+
+async function writePriorReceiptFileAtomic(
+  cachePath: string,
+  serialized: string,
+): Promise<void> {
+  const cacheDir = path.dirname(cachePath);
+  await fs.mkdir(cacheDir, { recursive: true, mode: 0o700 });
+  const cacheDirStat = await fs.lstat(cacheDir);
+  if (cacheDirStat.isSymbolicLink() || !cacheDirStat.isDirectory()) {
+    throw new PermanentFactoryError(
+      `Refusing non-directory or symlink receipt cache directory '${cacheDir}'`,
+    );
+  }
+  await fs.chmod(cacheDir, 0o700);
+  const tempPath = path.join(
+    cacheDir,
+    `.prior.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
+  );
+  try {
+    await fs.writeFile(tempPath, serialized, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    await fs.chmod(tempPath, 0o600);
+    await fs.rename(tempPath, cachePath);
+  } catch (err) {
+    await fs.unlink(tempPath).catch((): void => {
+      // Best-effort cleanup of temp prior-receipt file on write/rename error.
+    });
+    throw err;
+  }
+}
+
+/**
+ * Atomically records a non-shadow `action_required` receipt so the next `bmf review` on this
+ * branch/PR automatically runs a focused delta Round 2+ review instead of a cold full review.
+ */
+export async function writePriorActionRequiredReceipt(params: {
+  readonly receipt: ReviewReceiptV1;
+  readonly round: number;
+  readonly branch?: string;
+  readonly prNumber?: number;
+  readonly touchedPaths: readonly string[];
+  readonly ttlMs?: number;
+  readonly nowMs?: number;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly homeDir?: string;
+}): Promise<string[]> {
+  if (params.receipt.verdict !== 'action_required' || params.receipt.blockingCount <= 0) {
+    throw new PermanentFactoryError('Only action_required receipts may be saved as prior blockers');
+  }
+  const parsedReceipt = reviewReceiptV1Schema.safeParse(params.receipt);
+  if (!parsedReceipt.success) {
+    throw new PermanentFactoryError(
+      `Cannot persist invalid prior ReviewReceipt/v1: ${formatZodValidationIssues(parsedReceipt.error)}`,
+    );
+  }
+  const receipt = parsedReceipt.data;
+  const targetPaths: string[] = [];
+  if (params.branch !== undefined && params.branch.trim().length > 0) {
+    targetPaths.push(
+      resolvePriorActionRequiredCachePath({
+        repo: receipt.repo,
+        branch: params.branch,
+        ...(params.env === undefined ? {} : { env: params.env }),
+        ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
+      }),
+    );
+  }
+  if (params.prNumber !== undefined && Number.isSafeInteger(params.prNumber) && params.prNumber >= 1) {
+    targetPaths.push(
+      resolvePriorActionRequiredCachePath({
+        repo: receipt.repo,
+        prNumber: params.prNumber,
+        ...(params.env === undefined ? {} : { env: params.env }),
+        ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
+      }),
+    );
+  }
+  if (targetPaths.length === 0) {
+    return [];
+  }
+  const nowMs = params.nowMs ?? Date.now();
+  const ttlMs = params.ttlMs ?? PRIOR_ACTION_REQUIRED_TTL_MS;
+  const entry: PriorActionRequiredReceiptEntry = {
+    version: 1,
+    recordedAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + ttlMs).toISOString(),
+    repo: receipt.repo,
+    baseSha: receipt.baseSha,
+    headSha: receipt.headSha,
+    treeSha: receipt.treeSha,
+    round: Math.max(1, Math.min(MAX_INNER_REVIEW_ROUNDS, Math.trunc(params.round))),
+    ...(params.branch === undefined || params.branch.trim().length === 0
+      ? {}
+      : { branch: params.branch.trim() }),
+    ...(params.prNumber === undefined ? {} : { prNumber: params.prNumber }),
+    touchedPaths: [...params.touchedPaths],
+    receipt,
+  };
+  const serialized = `${JSON.stringify(entry, null, 2)}\n`;
+  for (const targetPath of targetPaths) {
+    await writePriorReceiptFileAtomic(targetPath, serialized);
+  }
+  return targetPaths;
+}
+
+async function readSinglePriorReceiptFile(
+  cachePath: string,
+  expectedRepo: string,
+  nowMs: number,
+): Promise<PriorActionRequiredReceiptEntry | null> {
+  const openFlags =
+    typeof fsConstants.O_NOFOLLOW === 'number'
+      ? fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW
+      : fsConstants.O_RDONLY;
+  let rawText: string;
+  let fh: Awaited<ReturnType<typeof fs.open>> | undefined;
+  try {
+    fh = await fs.open(cachePath, openFlags);
+    const stat = await fh.stat();
+    if (!stat.isFile() || stat.size > MAX_REVIEW_RECEIPT_BYTES) {
+      return null;
+    }
+    rawText = await fh.readFile('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fh !== undefined) {
+      await fh.close().catch((): void => {
+        // Best-effort close of prior receipt file descriptor.
+      });
+    }
+  }
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  const parsed = priorActionRequiredReceiptSchema.safeParse(parsedJson);
+  if (!parsed.success) {
+    return null;
+  }
+  const entry = parsed.data;
+  if (entry.repo !== expectedRepo || entry.receipt.verdict !== 'action_required') {
+    return null;
+  }
+  const recordedMs = Date.parse(entry.recordedAt);
+  const expiresMs = Date.parse(entry.expiresAt);
+  if (
+    !Number.isFinite(recordedMs) ||
+    !Number.isFinite(expiresMs) ||
+    expiresMs <= recordedMs ||
+    nowMs >= expiresMs
+  ) {
+    return null;
+  }
+  return entry;
+}
+
+/**
+ * Reads the most recent valid local `action_required` receipt for `(repo, prNumber)` or
+ * `(repo, branch)`. Returns `null` when absent, expired, or invalid.
+ */
+export async function readPriorActionRequiredReceipt(params: {
+  readonly repo: string;
+  readonly branch?: string;
+  readonly prNumber?: number;
+  readonly nowMs?: number;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly homeDir?: string;
+}): Promise<PriorActionRequiredReceiptEntry | null> {
+  const normalizedRepo = validateRepoSlug(params.repo, 'repo');
+  const nowMs = params.nowMs ?? Date.now();
+  const candidates: string[] = [];
+  if (params.prNumber !== undefined && Number.isSafeInteger(params.prNumber) && params.prNumber >= 1) {
+    candidates.push(
+      resolvePriorActionRequiredCachePath({
+        repo: normalizedRepo,
+        prNumber: params.prNumber,
+        ...(params.env === undefined ? {} : { env: params.env }),
+        ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
+      }),
+    );
+  }
+  if (params.branch !== undefined && params.branch.trim().length > 0) {
+    candidates.push(
+      resolvePriorActionRequiredCachePath({
+        repo: normalizedRepo,
+        branch: params.branch,
+        ...(params.env === undefined ? {} : { env: params.env }),
+        ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
+      }),
+    );
+  }
+
+  let best: { readonly entry: PriorActionRequiredReceiptEntry; readonly recordedMs: number } | null =
+    null;
+  for (const candidatePath of candidates) {
+    const entry = await readSinglePriorReceiptFile(candidatePath, normalizedRepo, nowMs);
+    if (entry === null) {
+      continue;
+    }
+    const recordedMs = Date.parse(entry.recordedAt);
+    if (best === null || recordedMs > best.recordedMs) {
+      best = { entry, recordedMs };
+    }
+  }
+  return best?.entry ?? null;
+}
+
+/** Clears local prior `action_required` receipt records for `(repo, prNumber)` / `(repo, branch)`. */
+export async function clearPriorActionRequiredReceipt(params: {
+  readonly repo: string;
+  readonly branch?: string;
+  readonly prNumber?: number;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly homeDir?: string;
+}): Promise<void> {
+  const normalizedRepo = validateRepoSlug(params.repo, 'repo');
+  const targets: string[] = [];
+  if (params.prNumber !== undefined && Number.isSafeInteger(params.prNumber) && params.prNumber >= 1) {
+    targets.push(
+      resolvePriorActionRequiredCachePath({
+        repo: normalizedRepo,
+        prNumber: params.prNumber,
+        ...(params.env === undefined ? {} : { env: params.env }),
+        ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
+      }),
+    );
+  }
+  if (params.branch !== undefined && params.branch.trim().length > 0) {
+    targets.push(
+      resolvePriorActionRequiredCachePath({
+        repo: normalizedRepo,
+        branch: params.branch,
+        ...(params.env === undefined ? {} : { env: params.env }),
+        ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
+      }),
+    );
+  }
+  for (const target of targets) {
+    await fs.unlink(target).catch((): void => {
+      // Missing prior receipt file is expected when clearing after a Round 1 pass.
+    });
+  }
+}
+
+async function detectCurrentBranchName(params: {
+  readonly checkoutDir: string;
+  readonly runner: ReviewProcessRunner;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}): Promise<string | undefined> {
+  const res = await params.runner({
+    bin: 'git',
+    argv: [...SAFE_GIT_ARGS, 'symbolic-ref', '--quiet', '--short', 'HEAD'],
+    cwd: params.checkoutDir,
+    env: buildScrubbedEnv(params.env),
+    timeoutMs: GIT_INSPECT_TIMEOUT_MS,
+  });
+  if (res.exitCode !== 0) {
+    return undefined;
+  }
+  const branch = res.stdout.trim();
+  if (branch.length === 0 || hasControlBytes(branch)) {
+    return undefined;
+  }
+  return branch;
+}
+
+async function isGitTreeReachable(params: {
+  readonly checkoutDir: string;
+  readonly treeSha: string;
+  readonly runner: ReviewProcessRunner;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}): Promise<boolean> {
+  const res = await params.runner({
+    bin: 'git',
+    argv: [...SAFE_GIT_ARGS, 'cat-file', '-e', `${params.treeSha}^{tree}`],
+    cwd: params.checkoutDir,
+    env: buildScrubbedEnv(params.env),
+    timeoutMs: GIT_INSPECT_TIMEOUT_MS,
+  });
+  return res.exitCode === 0;
+}
+
+async function captureDeltaReviewDiff(params: {
+  readonly checkoutDir: string;
+  readonly previousTreeSha: string;
+  readonly headTreeSha: string;
+  readonly runner: ReviewProcessRunner;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}): Promise<{ readonly incrementalDiff: string; readonly deltaTouchedPaths: readonly string[] }> {
+  const gitEnv = buildScrubbedEnv(params.env);
+  const diffRes = await params.runner({
+    bin: 'git',
+    argv: [
+      ...SAFE_GIT_ARGS,
+      'diff',
+      '--no-ext-diff',
+      params.previousTreeSha,
+      params.headTreeSha,
+    ],
+    cwd: params.checkoutDir,
+    env: gitEnv,
+    timeoutMs: GIT_INSPECT_TIMEOUT_MS,
+  });
+  if (diffRes.exitCode !== 0) {
+    throw new PermanentFactoryError(
+      formatProcessFailure(
+        `git diff ${params.previousTreeSha.slice(0, 12)} ${params.headTreeSha.slice(0, 12)}`,
+        diffRes,
+      ),
+    );
+  }
+  const rawRes = await params.runner({
+    bin: 'git',
+    argv: [
+      ...SAFE_GIT_ARGS,
+      'diff',
+      '--raw',
+      '--no-abbrev',
+      '--no-renames',
+      '-z',
+      params.previousTreeSha,
+      params.headTreeSha,
+    ],
+    cwd: params.checkoutDir,
+    env: gitEnv,
+    timeoutMs: GIT_INSPECT_TIMEOUT_MS,
+  });
+  const deltaTouchedPaths =
+    rawRes.exitCode === 0
+      ? parseGitDiffRawZeroOutput(rawRes.stdout)
+          .map((entry): string => entry.path)
+          .toSorted((left, right): number => (left < right ? -1 : left > right ? 1 : 0))
+      : [];
+  const rawDiff = diffRes.stdout;
+  const incrementalDiff =
+    rawDiff.length > MAX_DELTA_REVIEW_DIFF_CHARS
+      ? `${rawDiff.slice(0, MAX_DELTA_REVIEW_DIFF_CHARS - 128)}\n... [incremental diff truncated at ${String(MAX_DELTA_REVIEW_DIFF_CHARS)} chars; original length ${String(rawDiff.length)} chars]\n`
+      : rawDiff;
+  return { incrementalDiff, deltaTouchedPaths };
+}
+
+interface ServerPriorLookupResult {
+  readonly found?: {
+    readonly treeSha: string;
+    readonly headSha?: string;
+    readonly findings: readonly ReviewFinding[];
+  };
+  readonly errorNote?: string;
+}
+
+async function fetchPriorActionRequiredFromServer(params: {
+  readonly localCtx: LocalReviewTreeContext;
+  readonly prNumber?: number;
+  readonly authOptions: FactoryAuthOptions;
+  readonly tenant?: string;
+  readonly token?: string;
+  readonly nowMs: number;
+  readonly timeoutMs?: number;
+}): Promise<ServerPriorLookupResult> {
+  const fetchFn: FetchLike = params.authOptions.fetchFn ?? fetch;
+  try {
+    const auth = await resolveReviewAuthContext({
+      repo: params.localCtx.repo,
+      authOptions: params.authOptions,
+      ...(params.tenant === undefined ? {} : { tenant: params.tenant }),
+      ...(params.token === undefined ? {} : { token: params.token }),
+    });
+    if (auth.tenantId === undefined) {
+      return { errorNote: 'server /v1/reviews lookup skipped (tenantId unavailable)' };
+    }
+    const url = new URL(`${auth.serverUrl}/v1/reviews`);
+    url.searchParams.set('tenantId', auth.tenantId);
+    url.searchParams.set('repo', params.localCtx.repo);
+    url.searchParams.set('verdict', 'action_required');
+    url.searchParams.set('limit', '20');
+    const response = await fetchFn(url.toString(), {
+      method: 'GET',
+      headers: withCliTraceparent({
+        Authorization: `Bearer ${auth.accessToken}`,
+        accept: 'application/json',
+        'X-Factory-Tenant-Id': auth.tenantId,
+      }),
+      redirect: 'error',
+      signal: buildRequestSignal(
+        params.timeoutMs ?? REVIEW_HTTP_TIMEOUT_MS,
+        params.authOptions.signal,
+      ),
+    });
+    if (!response.ok) {
+      return { errorNote: `server /v1/reviews lookup returned HTTP ${String(response.status)}` };
+    }
+    const rawJson: unknown = await response.json();
+    const parsed = serverReviewsListResponseSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return { errorNote: 'server /v1/reviews lookup returned unexpected schema' };
+    }
+    const linkedPrNumbersByCacheKey = new Map<string, number>();
+    const headShaByCacheKey = new Map<string, string>();
+    for (const decision of parsed.data.admissionDecisions) {
+      if (decision.cacheKey !== null && decision.cacheKey !== undefined) {
+        if (decision.prNumber !== null && decision.prNumber !== undefined) {
+          linkedPrNumbersByCacheKey.set(decision.cacheKey, decision.prNumber);
+        }
+        if (
+          decision.headSha !== null &&
+          decision.headSha !== undefined &&
+          gitShaSchema.safeParse(decision.headSha).success
+        ) {
+          headShaByCacheKey.set(decision.cacheKey, decision.headSha);
+        }
+      }
+    }
+    const selected = selectPriorActionRequiredAttestation({
+      candidates: parsed.data.attestations,
+      repo: params.localCtx.repo,
+      baseSha: params.localCtx.baseSha,
+      currentTreeSha: params.localCtx.treeSha,
+      currentTouchedPaths: params.localCtx.touchedPaths,
+      ...(params.prNumber === undefined ? {} : { prNumber: params.prNumber }),
+      linkedPrNumbersByCacheKey,
+      nowMs: params.nowMs,
+    });
+    if (selected === undefined) {
+      return {};
+    }
+    const priorHeadSha = headShaByCacheKey.get(selected.candidate.cacheKey);
+    return {
+      found: {
+        treeSha: selected.candidate.treeSha,
+        ...(priorHeadSha === undefined ? {} : { headSha: priorHeadSha }),
+        findings: selected.blockingFindings,
+      },
+    };
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return { errorNote: `server /v1/reviews lookup failed (${detail.slice(0, 120)})` };
+  }
+}
+
+interface ResolvedDeltaReviewContext {
+  readonly scopeMode: ReviewScopeMode;
+  readonly effectiveRound: number;
+  readonly previousTreeSha?: string;
+  readonly previousHeadSha?: string;
+  readonly carriedFindings: readonly ReviewFinding[];
+  readonly incrementalDiff?: string;
+  readonly touchedPaths: readonly string[];
+  readonly priorReceiptSource?: PriorReceiptSource;
+  readonly fallbackReason?: DeltaReviewFallbackReason;
+  readonly fallbackDetail?: string;
+}
+
+async function resolveDeltaReviewContext(params: {
+  readonly mode: ReviewRunMode;
+  readonly options: BmfReviewRunOptions;
+  readonly localCtx: LocalReviewTreeContext;
+  readonly explicitPreviousTreeSha?: string;
+  readonly branch?: string;
+  readonly prNumber?: number;
+  readonly runner: ReviewProcessRunner;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly nowMs: number;
+}): Promise<ResolvedDeltaReviewContext> {
+  const { mode, options, localCtx, explicitPreviousTreeSha, branch, prNumber, runner, env, nowMs } =
+    params;
+  if (options.full === true) {
+    return {
+      scopeMode: 'full',
+      effectiveRound: 1,
+      carriedFindings: [],
+      touchedPaths: localCtx.touchedPaths,
+      fallbackReason: 'forced_full',
+      fallbackDetail: 'Full review requested via --full.',
+    };
+  }
+  if (localCtx.shadow || options.isShadowRun === true) {
+    return {
+      scopeMode: 'full',
+      effectiveRound: options.round ?? 1,
+      carriedFindings: options.carriedFindings ?? [],
+      touchedPaths: localCtx.touchedPaths,
+      fallbackReason: 'shadow_mode',
+      fallbackDetail: 'Shadow checkpoint reviews run full diff scope.',
+    };
+  }
+  if (options.round === 1 && explicitPreviousTreeSha === undefined) {
+    return {
+      scopeMode: 'full',
+      effectiveRound: 1,
+      carriedFindings: options.carriedFindings ?? [],
+      touchedPaths: localCtx.touchedPaths,
+      fallbackReason: 'explicit_round_1',
+      fallbackDetail: 'Full review requested via --round 1.',
+    };
+  }
+
+  let previousTreeSha: string | undefined = explicitPreviousTreeSha;
+  let previousHeadSha: string | undefined;
+  let carriedFindings: readonly ReviewFinding[] = options.carriedFindings ?? [];
+  let priorReceiptSource: PriorReceiptSource | undefined =
+    explicitPreviousTreeSha === undefined ? undefined : 'explicit';
+  let priorRound = 1;
+  let serverErrorNote: string | undefined;
+
+  const needPriorLookup = previousTreeSha === undefined || carriedFindings.length === 0;
+  if (needPriorLookup) {
+    const localPrior = await readPriorActionRequiredReceipt({
+      repo: localCtx.repo,
+      ...(branch === undefined ? {} : { branch }),
+      ...(prNumber === undefined ? {} : { prNumber }),
+      nowMs,
+      env,
+      ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+    });
+    if (localPrior !== null) {
+      const localMatchesExplicit =
+        previousTreeSha === undefined || localPrior.treeSha === previousTreeSha;
+      if (localMatchesExplicit) {
+        if (previousTreeSha === undefined) {
+          previousTreeSha = localPrior.treeSha;
+          priorReceiptSource = 'local';
+        }
+        previousHeadSha = localPrior.headSha;
+        priorRound = localPrior.round;
+        if (carriedFindings.length === 0) {
+          carriedFindings = localPrior.receipt.findings.filter(
+            (finding): boolean => finding.severity === 'blocker' || finding.severity === 'high',
+          );
+        }
+      }
+    }
+
+    const stillNeedsLookup = previousTreeSha === undefined || carriedFindings.length === 0;
+    if (
+      stillNeedsLookup &&
+      (await hasReviewAuthCredentials({
+        ...(options.token === undefined ? {} : { token: options.token }),
+        env,
+        ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+      }))
+    ) {
+      const serverLookup = await fetchPriorActionRequiredFromServer({
+        localCtx,
+        ...(prNumber === undefined ? {} : { prNumber }),
+        authOptions: options,
+        ...(options.tenant === undefined ? {} : { tenant: options.tenant }),
+        ...(options.token === undefined ? {} : { token: options.token }),
+        nowMs,
+        ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      });
+      serverErrorNote = serverLookup.errorNote;
+      if (serverLookup.found !== undefined) {
+        const serverMatchesExplicit =
+          previousTreeSha === undefined || serverLookup.found.treeSha === previousTreeSha;
+        if (serverMatchesExplicit) {
+          if (previousTreeSha === undefined) {
+            previousTreeSha = serverLookup.found.treeSha;
+            priorReceiptSource = 'server';
+          }
+          if (previousHeadSha === undefined && serverLookup.found.headSha !== undefined) {
+            previousHeadSha = serverLookup.found.headSha;
+          }
+          if (carriedFindings.length === 0) {
+            carriedFindings = serverLookup.found.findings;
+          }
+        }
+      }
+    }
+  }
+
+  if (previousTreeSha === undefined) {
+    const scopeChecked =
+      prNumber !== undefined
+        ? `PR #${String(prNumber)}`
+        : branch !== undefined
+          ? `branch '${branch}'`
+          : 'detached HEAD';
+    const noteSuffix = serverErrorNote === undefined ? '' : ` (${serverErrorNote})`;
+    return {
+      scopeMode: 'full',
+      effectiveRound: 1,
+      carriedFindings: [],
+      touchedPaths: localCtx.touchedPaths,
+      fallbackReason: 'no_prior_receipt',
+      fallbackDetail: `No prior action_required receipt found for ${scopeChecked}; running full review${noteSuffix}.`,
+    };
+  }
+
+  if (previousTreeSha === localCtx.treeSha) {
+    return {
+      scopeMode: 'full',
+      effectiveRound: 1,
+      carriedFindings: [],
+      touchedPaths: localCtx.touchedPaths,
+      fallbackReason: 'same_tree_sha',
+      fallbackDetail: `Prior action_required receipt matches current tree ${localCtx.treeSha.slice(0, 12)}; running full review.`,
+    };
+  }
+
+  const reachable = await isGitTreeReachable({
+    checkoutDir: localCtx.checkoutDir,
+    treeSha: previousTreeSha,
+    runner,
+    env,
+  });
+  const effectiveRound =
+    options.round !== undefined && options.round >= 2
+      ? options.round
+      : Math.min(Math.max(2, priorRound + 1), MAX_INNER_REVIEW_ROUNDS);
+  if (!reachable) {
+    if (mode === 'server') {
+      // Server-side review resolves prior staged Round-1 state by (repo, prNumber, previousTreeSha)
+      // even when the prior tree object is not present in the local git object store.
+      return {
+        scopeMode: 'delta',
+        effectiveRound,
+        previousTreeSha,
+        ...(previousHeadSha === undefined ? {} : { previousHeadSha }),
+        carriedFindings,
+        touchedPaths: localCtx.touchedPaths,
+        ...(priorReceiptSource === undefined ? {} : { priorReceiptSource }),
+      };
+    }
+    return {
+      scopeMode: 'full',
+      effectiveRound: 1,
+      carriedFindings: [],
+      touchedPaths: localCtx.touchedPaths,
+      fallbackReason: 'previous_tree_unreachable',
+      fallbackDetail: `Prior tree ${previousTreeSha.slice(0, 12)} is not reachable in local git objects; running full review.`,
+    };
+  }
+
+  const { incrementalDiff, deltaTouchedPaths } = await captureDeltaReviewDiff({
+    checkoutDir: localCtx.checkoutDir,
+    previousTreeSha,
+    headTreeSha: localCtx.treeSha,
+    runner,
+    env,
+  });
+  const touchedPaths = mergeSortedUniqueStrings(localCtx.touchedPaths, deltaTouchedPaths);
+
+  return {
+    scopeMode: 'delta',
+    effectiveRound,
+    previousTreeSha,
+    ...(previousHeadSha === undefined ? {} : { previousHeadSha }),
+    carriedFindings,
+    incrementalDiff,
+    touchedPaths,
+    ...(priorReceiptSource === undefined ? {} : { priorReceiptSource }),
+  };
 }
 
 /**
@@ -2032,24 +2815,68 @@ async function resolveReceiptFallbackModel(
  * `prepushReviewFindingSchema` / `LOCAL_CLI_REVIEW_OUTPUT_JSON_SCHEMA`.
  */
 export function buildGenericCliPrompt(request: ReviewRequest): string {
-  const roundNote =
-    request.round >= 2
-      ? `Round ${request.round} delta-only review (previousTreeSha=${request.previousTreeSha ?? 'unknown'}; carriedFindings=${request.carriedFindings.length}). Focus strictly on unresolved carried findings and regressions introduced since previousTreeSha.`
-      : 'Round 1 full diff review.';
   const verdictChoices = PREPUSH_VERDICT_OUTCOMES.map((value): string => JSON.stringify(value)).join(
     ' | ',
   );
   const findingFieldLines = LOCAL_CLI_REVIEW_FINDING_REQUIRED_KEYS.map(
     (fieldKey): string => `  - ${fieldKey}: ${LOCAL_CLI_REVIEW_FINDING_PROMPT_GUIDANCE[fieldKey]}`,
   );
-  return [
-    `Conduct a read-only code review for ${request.repo} (${request.baseSha}..${request.treeSha}).`,
-    roundNote,
+  const outputContractLines: readonly string[] = [
     'Return ONLY a single JSON object with keys: "verdict", "findings", "summary" (no markdown fences, no extra keys).',
     `- verdict: one of ${verdictChoices} ("action_required" if any finding has severity "blocker" or "high", otherwise "pass").`,
     '- summary: concise string summarizing the review.',
     `- findings: array of finding objects (empty [] when clean). Every finding object MUST include ONLY these ${LOCAL_CLI_REVIEW_FINDING_REQUIRED_KEYS.length} required fields:`,
     ...findingFieldLines,
+  ];
+
+  const isDelta =
+    request.round >= 2 &&
+    request.fullReview !== true &&
+    request.previousTreeSha !== undefined;
+  if (!isDelta) {
+    const fullNote =
+      request.fullReview === true
+        ? 'Full PR review (requested via --full).'
+        : 'Round 1 full diff review.';
+    return [
+      `Conduct a read-only code review for ${request.repo} (${request.baseSha}..${request.treeSha}).`,
+      fullNote,
+      ...outputContractLines,
+    ].join('\n');
+  }
+
+  const prevTree = request.previousTreeSha ?? 'unknown';
+  const touched = request.touchedPaths ?? [];
+  const maxDisplayedPaths = 100;
+  const touchedLines =
+    touched.length === 0
+      ? ['- (none reported)']
+      : [
+          ...touched.slice(0, maxDisplayedPaths).map((entry): string => `- ${entry}`),
+          ...(touched.length > maxDisplayedPaths
+            ? [`- (+${String(touched.length - maxDisplayedPaths)} more paths)`]
+            : []),
+        ];
+  const incrementalDiff = request.incrementalDiff ?? '';
+  const diffSection =
+    incrementalDiff.trim().length > 0
+      ? ['```diff', incrementalDiff.trimEnd(), '```']
+      : ['(no diff between previousTreeSha and treeSha)'];
+
+  return [
+    `Conduct a read-only code review for ${request.repo} (${request.baseSha}..${request.treeSha}).`,
+    `Round ${request.round} delta-only review (previousTreeSha=${prevTree}; carriedFindings=${request.carriedFindings.length}). Focus strictly on unresolved carried findings and regressions introduced since previousTreeSha. Do NOT cold-review unchanged files or invent new non-blocker style/refactor findings.`,
+    '',
+    `### Prior findings to verify resolved (${request.carriedFindings.length})`,
+    formatDeltaReviewPriorFindingsSection(request.carriedFindings),
+    '',
+    `### Touched paths for scope (${touched.length})`,
+    ...touchedLines,
+    '',
+    `### Incremental diff (${prevTree}..${request.treeSha})`,
+    ...diffSection,
+    '',
+    ...outputContractLines,
   ].join('\n');
 }
 
@@ -2660,7 +3487,7 @@ export async function runBmfReviewRun(
   const env = options.env ?? process.env;
   const fetchFn: FetchLike = options.fetchFn ?? fetch;
   const runner = options.runner ?? runProcess;
-  const round = options.round ?? 1;
+  const requestedRound = options.round;
   const tomlDefaults = await loadLocalReviewTomlDefaults(cwd);
   const effectiveModeOpt = options.mode ?? tomlDefaults.mode;
   const effectiveAdapterNames = options.adapterNames ?? tomlDefaults.adapterNames;
@@ -2680,20 +3507,20 @@ export async function runBmfReviewRun(
     mode = 'server';
   }
 
-  if (!Number.isSafeInteger(round) || round < 1 || round > MAX_INNER_REVIEW_ROUNDS) {
+  if (
+    requestedRound !== undefined &&
+    (!Number.isSafeInteger(requestedRound) ||
+      requestedRound < 1 ||
+      requestedRound > MAX_INNER_REVIEW_ROUNDS)
+  ) {
     throw new PermanentFactoryError(
-      `Review round must be an integer between 1 and ${MAX_INNER_REVIEW_ROUNDS}, got '${String(round)}'`,
+      `Review round must be an integer between 1 and ${MAX_INNER_REVIEW_ROUNDS}, got '${String(requestedRound)}'`,
     );
   }
-  const previousTreeSha =
+  const explicitPreviousTreeSha =
     options.previousTreeSha === undefined
       ? undefined
       : validateGitSha(options.previousTreeSha, '--previous-tree-sha');
-  if (round >= 2 && previousTreeSha === undefined) {
-    throw new PermanentFactoryError(
-      `Round ${round} incremental review requires '--previous-tree-sha <40-hex>'`,
-    );
-  }
 
   const localCtx = await captureLocalReviewTreeContext({
     cwd,
@@ -2710,12 +3537,55 @@ export async function runBmfReviewRun(
     env['FACTORY_SESSION_ID']?.trim() ||
     `author_${localCtx.headSha.slice(0, 12)}`;
 
-  const prNumber =
-    options.prNumber !== undefined
+  const nowMs = options.nowMs?.() ?? Date.now();
+  const isShadow = options.isShadowRun === true;
+  const branch = await detectCurrentBranchName({
+    checkoutDir: localCtx.checkoutDir,
+    runner,
+    env,
+  });
+  const prNumber = isShadow
+    ? undefined
+    : options.prNumber !== undefined
       ? options.prNumber
       : options.runner === undefined
         ? await detectCurrentPrNumber({ cwd: localCtx.checkoutDir, env, runner })
         : undefined;
+
+  const deltaCtx = await resolveDeltaReviewContext({
+    mode,
+    options,
+    localCtx,
+    ...(explicitPreviousTreeSha === undefined ? {} : { explicitPreviousTreeSha }),
+    ...(branch === undefined ? {} : { branch }),
+    ...(prNumber === undefined ? {} : { prNumber }),
+    runner,
+    env,
+    nowMs,
+  });
+  const round = deltaCtx.effectiveRound;
+  const previousTreeSha = deltaCtx.previousTreeSha;
+  const scopeMeta = {
+    reviewScopeMode: deltaCtx.scopeMode,
+    ...(deltaCtx.previousTreeSha === undefined
+      ? {}
+      : { previousTreeSha: deltaCtx.previousTreeSha }),
+    ...(deltaCtx.previousHeadSha === undefined
+      ? {}
+      : { previousHeadSha: deltaCtx.previousHeadSha }),
+    ...(deltaCtx.scopeMode === 'delta'
+      ? { priorFindingsCount: deltaCtx.carriedFindings.length }
+      : {}),
+    ...(deltaCtx.priorReceiptSource === undefined
+      ? {}
+      : { priorReceiptSource: deltaCtx.priorReceiptSource }),
+    ...(deltaCtx.fallbackReason === undefined
+      ? {}
+      : { deltaFallbackReason: deltaCtx.fallbackReason }),
+    ...(deltaCtx.fallbackDetail === undefined
+      ? {}
+      : { deltaFallbackDetail: deltaCtx.fallbackDetail }),
+  };
 
   if (mode === 'server') {
     const gitEnv = buildScrubbedEnv(env);
@@ -2773,11 +3643,12 @@ export async function runBmfReviewRun(
         prDeltaDigest: localCtx.prDeltaDigest,
         touchedPaths: localCtx.touchedPaths,
         ...(prNumber === undefined ? {} : { prNumber }),
-        ...(previousTreeSha === undefined
-          ? {}
-          : { previousHeadSha: previousTreeSha, previousTreeSha }),
-        ...(options.carriedFindings !== undefined && options.carriedFindings.length > 0
-          ? { priorBlockingFindings: options.carriedFindings }
+        ...(!isShadow && previousTreeSha !== undefined ? { previousTreeSha } : {}),
+        ...(!isShadow && deltaCtx.previousHeadSha !== undefined
+          ? { previousHeadSha: deltaCtx.previousHeadSha }
+          : {}),
+        ...(deltaCtx.carriedFindings.length > 0
+          ? { priorBlockingFindings: deltaCtx.carriedFindings }
           : {}),
         ...(options.force === true || options.fresh === true ? { force: true } : {}),
       }),
@@ -2938,6 +3809,29 @@ export async function runBmfReviewRun(
       ...(options.model === undefined ? {} : { model: options.model }),
     });
 
+    if (!localCtx.shadow && !isShadow) {
+      if (serverData.verdict === 'action_required' && serverData.blockingCount > 0) {
+        await writePriorActionRequiredReceipt({
+          receipt,
+          round,
+          ...(branch === undefined ? {} : { branch }),
+          ...(prNumber === undefined ? {} : { prNumber }),
+          touchedPaths: localCtx.touchedPaths,
+          nowMs,
+          env,
+          ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+        });
+      } else if (serverData.verdict === 'pass' && serverData.blockingCount === 0) {
+        await clearPriorActionRequiredReceipt({
+          repo: localCtx.repo,
+          ...(branch === undefined ? {} : { branch }),
+          ...(prNumber === undefined ? {} : { prNumber }),
+          env,
+          ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+        });
+      }
+    }
+
     recordReviewVerdictMetric(serverData.verdict, 'server');
     return {
       ok: true,
@@ -2955,6 +3849,7 @@ export async function runBmfReviewRun(
       touchedPaths: localCtx.touchedPaths,
       touchedBarrierPaths: localCtx.touchedBarrierPaths,
       round,
+      ...scopeMeta,
       verdict: serverData.verdict,
       blockingCount: serverData.blockingCount,
       heldCount: serverData.heldCount,
@@ -2967,11 +3862,10 @@ export async function runBmfReviewRun(
     };
   }
 
-  const nowMs = options.nowMs?.() ?? Date.now();
   const canUseLocalCache =
     options.fresh !== true &&
     !localCtx.shadow &&
-    options.isShadowRun !== true &&
+    !isShadow &&
     round === 1 &&
     (options.quorum ?? 1) === 1;
 
@@ -3066,6 +3960,7 @@ export async function runBmfReviewRun(
         touchedPaths: localCtx.touchedPaths,
         touchedBarrierPaths: localCtx.touchedBarrierPaths,
         round,
+        ...scopeMeta,
         verdict: cachedReceipt.verdict,
         blockingCount: cachedReceipt.blockingCount,
         heldCount: 0,
@@ -3109,8 +4004,13 @@ export async function runBmfReviewRun(
     baseSha: localCtx.baseSha,
     treeSha: localCtx.treeSha,
     round,
-    carriedFindings: options.carriedFindings ?? [],
+    carriedFindings: deltaCtx.carriedFindings,
     ...(previousTreeSha === undefined ? {} : { previousTreeSha }),
+    ...(deltaCtx.incrementalDiff === undefined
+      ? {}
+      : { incrementalDiff: deltaCtx.incrementalDiff }),
+    ...(deltaCtx.scopeMode === 'delta' ? { touchedPaths: deltaCtx.touchedPaths } : {}),
+    ...(options.full === true ? { fullReview: true } : {}),
   };
 
   const poolResult = await runReviewerAdapterPool(
@@ -3123,21 +4023,36 @@ export async function runBmfReviewRun(
   );
 
   // Persist passing, non-shadow receipts atomically before submission so submit retries never
-  // re-burn LLM review time.
-  if (
-    poolResult.verdict === 'pass' &&
-    poolResult.blockingCount === 0 &&
-    !localCtx.shadow &&
-    options.isShadowRun !== true
-  ) {
-    await writeLocalReceiptCache({
-      receipt: poolResult.receipt,
-      prDeltaDigest: localCtx.prDeltaDigest,
-      isShadow: false,
-      nowMs: options.nowMs?.() ?? Date.now(),
-      env,
-      ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
-    });
+  // re-burn LLM review time. Record action_required receipts separately for delta Round 2+.
+  if (!localCtx.shadow && !isShadow) {
+    if (poolResult.verdict === 'pass' && poolResult.blockingCount === 0) {
+      await writeLocalReceiptCache({
+        receipt: poolResult.receipt,
+        prDeltaDigest: localCtx.prDeltaDigest,
+        isShadow: false,
+        nowMs: options.nowMs?.() ?? Date.now(),
+        env,
+        ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+      });
+      await clearPriorActionRequiredReceipt({
+        repo: localCtx.repo,
+        ...(branch === undefined ? {} : { branch }),
+        ...(prNumber === undefined ? {} : { prNumber }),
+        env,
+        ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+      });
+    } else if (poolResult.verdict === 'action_required' && poolResult.blockingCount > 0) {
+      await writePriorActionRequiredReceipt({
+        receipt: poolResult.receipt,
+        round,
+        ...(branch === undefined ? {} : { branch }),
+        ...(prNumber === undefined ? {} : { prNumber }),
+        touchedPaths: localCtx.touchedPaths,
+        nowMs: options.nowMs?.() ?? Date.now(),
+        env,
+        ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+      });
+    }
   }
 
   const fixBrief = formatPrepushFixBrief({
@@ -3211,6 +4126,7 @@ export async function runBmfReviewRun(
     touchedPaths: localCtx.touchedPaths,
     touchedBarrierPaths: localCtx.touchedBarrierPaths,
     round,
+    ...scopeMeta,
     verdict: poolResult.verdict,
     blockingCount: poolResult.blockingCount,
     heldCount: poolResult.heldCount,

@@ -229,6 +229,9 @@ export interface TaskContract {
   readonly mustRedControls: readonly string[];
 }
 
+/** Maximum characters embedded in a delta review prompt's incremental diff section. */
+export const MAX_DELTA_REVIEW_DIFF_CHARS = 256_000;
+
 /** Normalized review request passed to a pluggable `ReviewerAdapter`. */
 export interface ReviewRequest {
   readonly repo: string;
@@ -237,6 +240,9 @@ export interface ReviewRequest {
   readonly round: number;
   readonly previousTreeSha?: string;
   readonly carriedFindings: readonly ReviewFinding[];
+  readonly incrementalDiff?: string;
+  readonly touchedPaths?: readonly string[];
+  readonly fullReview?: boolean;
   readonly intent?: string;
   readonly deterministicNbxContext?: string;
   readonly taskContract?: TaskContract;
@@ -698,6 +704,22 @@ export const reviewRequestSchema: z.ZodType<ReviewRequest> = z
     round: z.number().int().min(1).max(MAX_INNER_REVIEW_ROUNDS),
     previousTreeSha: normalizedGitShaSchema.optional(),
     carriedFindings: z.array(prepushReviewFindingSchema).max(256).default([]),
+    incrementalDiff: z
+      .string()
+      .refine((v): boolean => !v.includes('\0'), 'incrementalDiff must not contain NUL bytes')
+      .max(MAX_DELTA_REVIEW_DIFF_CHARS)
+      .optional(),
+    touchedPaths: z
+      .array(
+        z
+          .string()
+          .refine((v): boolean => !hasControlBytes(v), 'touchedPath must not contain control bytes')
+          .transform((v): string => normalizeRepoPath(v))
+          .refine((v): boolean => v.length >= 1 && v.length <= 1_024, 'touchedPath must be 1..1024 chars'),
+      )
+      .max(4_096)
+      .optional(),
+    fullReview: z.boolean().optional(),
     intent: z
       .string()
       .refine((v): boolean => !hasDisallowedFindingControlBytes(v), 'intent contains disallowed control bytes')
@@ -715,7 +737,7 @@ export const reviewRequestSchema: z.ZodType<ReviewRequest> = z
     taskContract: taskContractSchema.optional(),
   })
   .superRefine((data, ctx): void => {
-    if (data.round >= 2 && data.previousTreeSha === undefined) {
+    if (data.round >= 2 && data.previousTreeSha === undefined && data.fullReview !== true) {
       ctx.addIssue({
         code: 'custom',
         path: ['previousTreeSha'],
@@ -730,6 +752,9 @@ export const reviewRequestSchema: z.ZodType<ReviewRequest> = z
     round: data.round,
     carriedFindings: data.carriedFindings,
     ...(data.previousTreeSha === undefined ? {} : { previousTreeSha: data.previousTreeSha }),
+    ...(data.incrementalDiff === undefined ? {} : { incrementalDiff: data.incrementalDiff }),
+    ...(data.touchedPaths === undefined ? {} : { touchedPaths: data.touchedPaths }),
+    ...(data.fullReview === undefined ? {} : { fullReview: data.fullReview }),
     ...(data.intent === undefined ? {} : { intent: data.intent }),
     ...(data.deterministicNbxContext === undefined
       ? {}
@@ -3050,4 +3075,150 @@ export function formatPrepushFixBrief(params: {
   }
 
   return `${lines.join('\n')}\n`;
+}
+
+/** Candidate prior `action_required` attestation record inspected for delta Round 2+ review. */
+export interface PriorActionRequiredCandidate {
+  readonly cacheKey: string;
+  readonly repo: string;
+  readonly baseSha: string;
+  readonly treeSha: string;
+  readonly verdict: PrepushVerdictOutcome;
+  readonly blockingCount: number;
+  readonly findings: readonly ReviewFinding[];
+  readonly touchedPaths?: readonly string[];
+  readonly issuedAt: string;
+  readonly expiresAt: string;
+  readonly isShadow: boolean;
+}
+
+/** Selection inputs for `selectPriorActionRequiredAttestation`. */
+export interface SelectPriorActionRequiredParams {
+  readonly candidates: readonly PriorActionRequiredCandidate[];
+  readonly repo: string;
+  readonly baseSha: string;
+  readonly currentTreeSha: string;
+  readonly currentTouchedPaths: readonly string[];
+  readonly prNumber?: number;
+  readonly linkedPrNumbersByCacheKey?: ReadonlyMap<string, number>;
+  readonly nowMs: number;
+}
+
+/** Selected prior `action_required` attestation plus its normalized blocking findings. */
+export interface SelectedPriorActionRequired {
+  readonly candidate: PriorActionRequiredCandidate;
+  readonly blockingFindings: readonly ReviewFinding[];
+  readonly matchReason: 'pr_number' | 'base_and_paths';
+}
+
+function hasOverlappingNormalizedPaths(
+  left: readonly string[],
+  right: readonly string[],
+): boolean {
+  if (left.length === 0 || right.length === 0) {
+    return false;
+  }
+  const leftSet = new Set(left.map((entry): string => normalizeRepoPath(entry)));
+  for (const entry of right) {
+    if (leftSet.has(normalizeRepoPath(entry))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Selects the latest valid prior `action_required` attestation matching the current branch or PR
+ * for a delta Round 2+ review. Rejects shadow, expired, same-tree, cross-repo, cross-PR, and
+ * non-overlapping disjoint-branch candidates so unrelated PRs never cross-contaminate.
+ */
+export function selectPriorActionRequiredAttestation(
+  params: SelectPriorActionRequiredParams,
+): SelectedPriorActionRequired | undefined {
+  const normalizedRepo = params.repo.trim().toLowerCase();
+  const normalizedBaseSha = params.baseSha.trim().toLowerCase();
+  const normalizedCurrentTreeSha = params.currentTreeSha.trim().toLowerCase();
+
+  let bestPrMatch: { readonly item: SelectedPriorActionRequired; readonly issuedMs: number } | undefined;
+  let bestBaseMatch: { readonly item: SelectedPriorActionRequired; readonly issuedMs: number } | undefined;
+
+  for (const candidate of params.candidates) {
+    if (candidate.isShadow || candidate.verdict !== 'action_required') {
+      continue;
+    }
+    if (candidate.repo.trim().toLowerCase() !== normalizedRepo) {
+      continue;
+    }
+    if (candidate.treeSha.trim().toLowerCase() === normalizedCurrentTreeSha) {
+      continue;
+    }
+    const expiresMs = Date.parse(candidate.expiresAt);
+    const issuedMs = Date.parse(candidate.issuedAt);
+    if (!Number.isFinite(expiresMs) || !Number.isFinite(issuedMs) || expiresMs <= params.nowMs) {
+      continue;
+    }
+    const blockingFindings = candidate.findings.filter((finding): boolean =>
+      BLOCKING_SEVERITIES.has(finding.severity),
+    );
+    if (blockingFindings.length === 0) {
+      continue;
+    }
+
+    const linkedPr = params.linkedPrNumbersByCacheKey?.get(candidate.cacheKey);
+    if (params.prNumber !== undefined && linkedPr !== undefined) {
+      if (linkedPr === params.prNumber) {
+        if (bestPrMatch === undefined || issuedMs > bestPrMatch.issuedMs) {
+          bestPrMatch = {
+            item: { candidate, blockingFindings, matchReason: 'pr_number' },
+            issuedMs,
+          };
+        }
+      }
+      // Explicitly linked to a different PR — never reuse it.
+      continue;
+    }
+
+    if (candidate.baseSha.trim().toLowerCase() !== normalizedBaseSha) {
+      continue;
+    }
+    const candidatePaths =
+      candidate.touchedPaths !== undefined && candidate.touchedPaths.length > 0
+        ? candidate.touchedPaths
+        : blockingFindings.map((finding): string => finding.file);
+    if (!hasOverlappingNormalizedPaths(params.currentTouchedPaths, candidatePaths)) {
+      continue;
+    }
+    if (bestBaseMatch === undefined || issuedMs > bestBaseMatch.issuedMs) {
+      bestBaseMatch = {
+        item: { candidate, blockingFindings, matchReason: 'base_and_paths' },
+        issuedMs,
+      };
+    }
+  }
+
+  return bestPrMatch?.item ?? bestBaseMatch?.item;
+}
+
+/** Formats exact prior blocking findings into a numbered list for delta Round 2+ review prompts. */
+export function formatDeltaReviewPriorFindingsSection(
+  findings: readonly ReviewFinding[],
+): string {
+  if (findings.length === 0) {
+    return '- (none provided — verify no regressions were introduced in the incremental diff)';
+  }
+  const lines: string[] = [];
+  findings.forEach((finding, idx): void => {
+    const tierSuffix =
+      finding.evidenceTier === undefined ? '' : ` [tier=${String(finding.evidenceTier)}]`;
+    lines.push(
+      `- #${String(idx + 1)} [${finding.severity.toUpperCase()}]${tierSuffix} ${normalizeRepoPath(finding.file)}:${String(finding.line)} (${finding.category})`,
+    );
+    lines.push(`  Problem: ${finding.problem}`);
+    lines.push(`  Consequence: ${finding.consequence}`);
+    lines.push(`  Remedy: ${finding.remedy}`);
+    if (finding.reproCommand !== undefined && finding.reproCommand.length > 0) {
+      lines.push(`  Repro: ${finding.reproCommand}`);
+    }
+  });
+  return lines.join('\n');
 }

@@ -520,11 +520,15 @@ const REVIEW_RUN_FLAGS = {
       Flag.withDescription('Model identifier override for local or server review'),
     ),
   ),
-  round: boundedIntFlag('round', 1, MAX_INNER_REVIEW_ROUNDS).pipe(
-    Flag.withDefault(1),
-    Flag.withDescription(
-      `Inner shift-left review round (1-${MAX_INNER_REVIEW_ROUNDS}, default: 1)`,
+  round: Flag.optional(
+    boundedIntFlag('round', 1, MAX_INNER_REVIEW_ROUNDS).pipe(
+      Flag.withDescription(
+        `Inner shift-left review round (1-${MAX_INNER_REVIEW_ROUNDS}; auto-detected when a prior action_required receipt exists)`,
+      ),
     ),
+  ),
+  full: strictBoolFlag('full').pipe(
+    Flag.withDescription('Force a full PR review instead of a delta Round 2+ review'),
   ),
   previousTreeSha: Flag.optional(
     nonEmptyStringFlag('previous-tree-sha').pipe(
@@ -1287,15 +1291,17 @@ export function createFactoryCliCommand(deps: FactoryCliDeps = {}): CliCommand<'
       const url = optionToUndefined(config.url);
       const quorum: 1 | 2 = config.quorum === 2 ? 2 : 1;
 
+      const round = optionToUndefined(config.round);
       const baseRunOpts = {
         ...buildBaseAuthOptions(deps, url, writeStdout, writeStderr),
-        round: config.round,
         quorum,
+        full: config.full,
         shadow: config.shadow,
         allowDirty: config.allowDirty,
         isShadowRun: config.isShadowRun,
         fresh: config.fresh,
         force: config.force,
+        ...(round === undefined ? {} : { round }),
         ...(baseRef === undefined ? {} : { baseRef }),
         ...(mode === undefined ? {} : { mode }),
         ...(submit === undefined ? {} : { submit }),
