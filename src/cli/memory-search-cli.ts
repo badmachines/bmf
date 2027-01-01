@@ -9,7 +9,7 @@ import { z } from 'zod';
 
 import { PermanentFactoryError } from '../domain/errors.js';
 import { withCliTraceparent } from '../observability/cli-telemetry.js';
-import { MEMORY_FACT_KINDS, type MemoryFactKind } from '../domain/memory-schemas.js';
+import type { MemoryFactKind } from '../domain/memory-schemas.js';
 import { tenantIdSchema } from '../domain/tenant-schemas.js';
 import type { FactoryAuthOptions } from './factory-auth.js';
 import {
@@ -27,9 +27,10 @@ export const MAX_MEMORY_SEARCH_LIMIT = 100;
 
 const MEMORY_SEARCH_HTTP_TIMEOUT_MS = 30_000;
 
-const searchFactSchema = z.object({
-  id: z.string().min(1),
-  kind: z.enum(MEMORY_FACT_KINDS),
+const flatSearchFactSchema = z.object({
+  id: z.string().min(1).optional(),
+  factId: z.string().min(1).optional(),
+  kind: z.string().min(1),
   statement: z.string().optional(),
   summary: z.string().optional(),
   title: z.string().optional(),
@@ -43,15 +44,31 @@ const searchFactSchema = z.object({
   updatedAt: z.string().optional(),
 });
 
+const wrappedSearchFactSchema = z.object({
+  fact: flatSearchFactSchema,
+  score: z.number().optional(),
+});
+
+const searchFactEntrySchema = z.union([wrappedSearchFactSchema, flatSearchFactSchema]);
+
 const searchCheckpointSchema = z.object({
   id: z.string().optional(),
   sessionId: z.string().optional(),
+  commitSha: z.string().optional(),
+  branch: z.string().optional(),
   summary: z.string().optional(),
   goal: z.string().optional(),
   nextStep: z.string().optional(),
   updatedAt: z.string().optional(),
   createdAt: z.string().optional(),
 });
+
+const wrappedSearchCheckpointSchema = z.object({
+  checkpoint: searchCheckpointSchema,
+  score: z.number().optional(),
+});
+
+const searchCheckpointEntrySchema = z.union([wrappedSearchCheckpointSchema, searchCheckpointSchema]);
 
 const searchSourceCardSchema = z.object({
   title: z.string(),
@@ -66,21 +83,68 @@ const searchSourceCardSchema = z.object({
 const memorySearchResponseSchema = z.object({
   ok: z.literal(true),
   tenantId: z.string().min(1),
-  facts: z.array(searchFactSchema).default([]),
-  checkpoints: z.array(searchCheckpointSchema).default([]),
+  facts: z.array(searchFactEntrySchema).default([]),
+  checkpoints: z.array(searchCheckpointEntrySchema).default([]),
   sourceCards: z.array(searchSourceCardSchema).optional(),
   abstain: z.boolean().optional(),
   abstainReason: z.string().optional(),
 });
 
-/** Fact item returned by `bmf memory search`. */
-export type BmfMemorySearchFact = z.infer<typeof searchFactSchema>;
+/** Normalized fact item returned by `bmf memory search`. */
+export interface BmfMemorySearchFact {
+  readonly id: string;
+  readonly kind: string;
+  readonly statement?: string;
+  readonly summary?: string;
+  readonly title?: string;
+  readonly content?: string;
+  readonly status?: string;
+  readonly stratum?: number;
+  readonly repo?: string;
+  readonly confidence?: number;
+  readonly score?: number;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
+}
 
 /** Checkpoint item returned by `bmf memory search`. */
 export type BmfMemorySearchCheckpoint = z.infer<typeof searchCheckpointSchema>;
 
 /** Compact transcript/Slack excerpt card returned by `bmf memory search`. */
 export type BmfMemorySearchSourceCard = z.infer<typeof searchSourceCardSchema>;
+
+function normalizeSearchFact(entry: z.infer<typeof searchFactEntrySchema>): BmfMemorySearchFact {
+  const inner = 'fact' in entry ? entry.fact : entry;
+  const outerScore = 'fact' in entry ? entry.score : undefined;
+  const resolvedId = inner.id ?? inner.factId;
+  if (resolvedId === undefined) {
+    throw new PermanentFactoryError(
+      'Invalid search response schema from POST /v1/memory/search: fact is missing both id and factId',
+    );
+  }
+  const score = outerScore ?? inner.score;
+  return {
+    id: resolvedId,
+    kind: inner.kind,
+    ...(inner.statement === undefined ? {} : { statement: inner.statement }),
+    ...(inner.summary === undefined ? {} : { summary: inner.summary }),
+    ...(inner.title === undefined ? {} : { title: inner.title }),
+    ...(inner.content === undefined ? {} : { content: inner.content }),
+    ...(inner.status === undefined ? {} : { status: inner.status }),
+    ...(inner.stratum === undefined ? {} : { stratum: inner.stratum }),
+    ...(inner.repo === undefined ? {} : { repo: inner.repo }),
+    ...(inner.confidence === undefined ? {} : { confidence: inner.confidence }),
+    ...(score === undefined ? {} : { score }),
+    ...(inner.createdAt === undefined ? {} : { createdAt: inner.createdAt }),
+    ...(inner.updatedAt === undefined ? {} : { updatedAt: inner.updatedAt }),
+  };
+}
+
+function normalizeSearchCheckpoint(
+  entry: z.infer<typeof searchCheckpointEntrySchema>,
+): BmfMemorySearchCheckpoint {
+  return 'checkpoint' in entry ? entry.checkpoint : entry;
+}
 
 /** Options accepted by `runBmfMemorySearch`. */
 export interface BmfMemorySearchOptions extends FactoryAuthOptions, ResolveCliRepoOptions {
@@ -204,8 +268,10 @@ export async function runBmfMemorySearch(
     tenantId: parsed.data.tenantId,
     repo,
     query,
-    facts: parsed.data.facts,
-    checkpoints: parsed.data.checkpoints,
+    facts: parsed.data.facts.map((entry): BmfMemorySearchFact => normalizeSearchFact(entry)),
+    checkpoints: parsed.data.checkpoints.map(
+      (entry): BmfMemorySearchCheckpoint => normalizeSearchCheckpoint(entry),
+    ),
     sourceCards: parsed.data.sourceCards ?? [],
     abstain: parsed.data.abstain ?? false,
     ...(parsed.data.abstainReason === undefined
