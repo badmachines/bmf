@@ -1396,6 +1396,7 @@ describe('bmf review run — server mode & local adapter pool failover', () => {
         };
 
         const runOut: string[] = [];
+        const runErr: string[] = [];
         const exitCode = await runFactoryCli(
           [
             'review',
@@ -1417,10 +1418,17 @@ describe('bmf review run — server mode & local adapter pool failover', () => {
             writeStdout: (t): void => {
               runOut.push(t);
             },
-            writeStderr: (): void => undefined,
+            writeStderr: (t): void => {
+              runErr.push(t);
+            },
           },
         );
-        assert.equal(exitCode, 0);
+        const dirtyStatus = exitCode === 0 ? '' : await execGit(repoDir, ['status', '--porcelain']);
+        assert.equal(
+          exitCode,
+          0,
+          `Expected exitCode 0, got ${String(exitCode)}; stderr=${runErr.join('')}; stdout=${runOut.join('')}; status=${JSON.stringify(dirtyStatus)}`,
+        );
         assert.equal(submittedCount, 1);
         const parsedRun: unknown = JSON.parse(runOut.join(''));
         assert.ok(
