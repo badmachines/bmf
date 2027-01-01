@@ -24,6 +24,7 @@ import { saveFactoryAuthState } from '../src/cli/factory-auth.js';
 import { dispatchFactoryBacklog } from '../src/cli/factory-backlog.js';
 import { runBmfDoctor } from '../src/cli/factory-doctor.js';
 import { loadLocalReviewTomlDefaults } from '../src/cli/factory-review.js';
+import { runBmfMemorySearch } from '../src/cli/memory-search-cli.js';
 import type { WorkGraphFrontierView } from '../src/projections/work-graph-views.js';
 
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
@@ -301,5 +302,67 @@ describe('bmf dogfood UX fixes and backlog CLI', () => {
       tenantId: 'gh-inst_1001',
       mode: 'verify-only',
     });
+  });
+
+  it('normalizes nested { fact: { factId, ... }, score } and flat memory search items', async () => {
+    const report = await runBmfMemorySearch({
+      query: 'Incus',
+      repo: 'badmachines/factory',
+      serverUrl: 'https://factory.badmachines.ai',
+      token: 'tok_test_123',
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            tenantId: 'badmachines',
+            facts: [
+              {
+                fact: {
+                  factId: 'run:abc123',
+                  kind: 'pitfall',
+                  title: 'Incus instance ID constraint',
+                  summary: 'Must match RFC 1123',
+                  confidence: 0.8,
+                },
+                score: 0.038,
+              },
+              {
+                id: 'fact:flat1',
+                kind: 'workflow_lesson',
+                summary: 'Flat format still supported',
+                score: 0.5,
+              },
+            ],
+            checkpoints: [
+              {
+                checkpoint: {
+                  id: 'cp:1',
+                  commitSha: 'a'.repeat(40),
+                  summary: 'Checkpoint summary',
+                },
+                score: 0.9,
+              },
+              {
+                id: 'cp:2',
+                summary: 'Flat checkpoint',
+              },
+            ],
+            sourceCards: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    });
+
+    assert.equal(report.tenantId, 'badmachines');
+    assert.equal(report.facts.length, 2);
+    assert.equal(report.facts[0]?.id, 'run:abc123');
+    assert.equal(report.facts[0]?.kind, 'pitfall');
+    assert.equal(report.facts[0]?.score, 0.038);
+    assert.equal(report.facts[0]?.confidence, 0.8);
+    assert.equal(report.facts[1]?.id, 'fact:flat1');
+    assert.equal(report.facts[1]?.kind, 'workflow_lesson');
+    assert.equal(report.checkpoints.length, 2);
+    assert.equal(report.checkpoints[0]?.id, 'cp:1');
+    assert.equal(report.checkpoints[1]?.id, 'cp:2');
   });
 });
