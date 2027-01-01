@@ -66,7 +66,10 @@ import {
   renderReviewRunCard,
   renderReviewStatusCard,
   renderReviewSubmitCard,
+  renderTasksActionCard,
+  renderTasksBacklogCard,
   renderTasksCreatedCard,
+  renderTasksDispatchCard,
   renderTasksLinkedCard,
   renderTasksReport,
   renderUpdateSummary,
@@ -98,6 +101,12 @@ import {
   type FactoryAuthOptions,
   type FactoryLoginOptions,
 } from './factory-auth.js';
+import {
+  advanceFactoryTask,
+  claimFactoryTask,
+  dispatchFactoryBacklog,
+  listFactoryBacklog,
+} from './factory-backlog.js';
 import {
   runBmfDoctor,
   type BmfDoctorOptions,
@@ -1920,6 +1929,44 @@ export function createFactoryCliCommand(deps: FactoryCliDeps = {}): CliCommand<'
       renderTasksLinkedCard(ui, linked);
       ui.outro(ui.colors.green(`Linked #${linked.id}`));
     },
+    listBacklog: (input) =>
+      listFactoryBacklog({
+        ...buildBaseAuthOptions(deps, undefined, writeStdout, writeStderr),
+        ...input,
+      }),
+    dispatchBacklog: (input) =>
+      dispatchFactoryBacklog({
+        ...buildBaseAuthOptions(deps, undefined, writeStdout, writeStderr),
+        ...input,
+      }),
+    claimTask: (input) =>
+      claimFactoryTask({
+        ...buildBaseAuthOptions(deps, undefined, writeStdout, writeStderr),
+        ...input,
+      }),
+    advanceTask: (input) =>
+      advanceFactoryTask({
+        ...buildBaseAuthOptions(deps, undefined, writeStdout, writeStderr),
+        ...input,
+      }),
+    renderBacklog: (report): void => {
+      const ui = createCommandUi(deps);
+      ui.intro('bmf tasks backlog');
+      renderTasksBacklogCard(ui, report);
+      ui.outro(`${report.count} ready`);
+    },
+    renderDispatched: (report): void => {
+      const ui = createCommandUi(deps);
+      ui.intro('bmf tasks dispatch');
+      renderTasksDispatchCard(ui, report);
+      ui.outro(ui.colors.green(`Dispatched ${report.session.sessionId}`));
+    },
+    renderTaskAction: (title, sessionId, payload): void => {
+      const ui = createCommandUi(deps);
+      ui.intro('bmf tasks');
+      renderTasksActionCard(ui, title, sessionId, payload);
+      ui.outro(sessionId);
+    },
   });
 
   // ── Plan & Memory: memory (ingest, reset, search) ─────────────────────────
@@ -2298,8 +2345,12 @@ export function createFactoryCliCommand(deps: FactoryCliDeps = {}): CliCommand<'
           return 0;
         } catch (err: unknown) {
           spin.error('Search failed');
-          renderBmfError(ui, errorMessage(err), 'Memory search failed', {
-            next: 'bmf auth status',
+          const msg = errorMessage(err);
+          const nextHint = /tenantid/i.test(msg)
+            ? 'pass --tenant <tenant-id> or run inside a registered repo'
+            : 'bmf auth status';
+          renderBmfError(ui, msg, 'Memory search failed', {
+            next: nextHint,
             ...(token === undefined ? {} : { secrets: [token] }),
           });
           return 1;

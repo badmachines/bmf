@@ -2558,7 +2558,12 @@ export async function loadLocalReviewTomlDefaults(
   const candidate: Record<string, unknown> = {};
   if ('mode' in reviewSection) {
     const rawMode = reviewSection.mode;
-    if (rawMode !== 'enforce' && rawMode !== 'observe' && rawMode !== 'off') {
+    if (
+      rawMode !== 'auto' &&
+      rawMode !== 'enforce' &&
+      rawMode !== 'observe' &&
+      rawMode !== 'off'
+    ) {
       candidate['mode'] = rawMode;
     }
   }

@@ -37,6 +37,7 @@ import {
   type ResolveRepoFromGitCwdOptions,
 } from '../lib/memory-sync-discovery.js';
 import {
+  boundedIntFlag,
   effectFromAsync,
   jsonFlag,
   nonEmptyStringFlag,
@@ -46,6 +47,11 @@ import {
   strictBoolFlag,
   type CliCommand,
 } from './effect-cli-runner.js';
+import type {
+  DispatchBacklogReport,
+  DispatchMode,
+  ListFactoryBacklogReport,
+} from './factory-backlog.js';
 
 export type WorkGraphPortResolver = (provider: string) => WorkGraphPort;
 
@@ -115,6 +121,31 @@ export interface TasksCliIo extends ResolveCliRepoOptions {
   readonly renderTasks?: (frontier: WorkGraphFrontierView, rollup?: WorkGraphRollupView) => void;
   readonly renderCreated?: (created: CreatedWorkItemResult) => void;
   readonly renderLinked?: (linked: LinkedWorkItemResult) => void;
+  readonly listBacklog?: (input: {
+    readonly repo?: string;
+    readonly limit?: number;
+    readonly tenantId?: string;
+  }) => Promise<ListFactoryBacklogReport>;
+  readonly dispatchBacklog?: (input: {
+    readonly sessionId: string;
+    readonly mode: DispatchMode;
+    readonly baseBranch?: string;
+    readonly tenantId?: string;
+  }) => Promise<DispatchBacklogReport>;
+  readonly claimTask?: (input: {
+    readonly sessionId: string;
+    readonly agentId?: string;
+    readonly tenantId?: string;
+  }) => Promise<unknown>;
+  readonly advanceTask?: (input: {
+    readonly sessionId: string;
+    readonly stage: string;
+    readonly evidence?: string;
+    readonly tenantId?: string;
+  }) => Promise<unknown>;
+  readonly renderBacklog?: (report: ListFactoryBacklogReport) => void;
+  readonly renderDispatched?: (report: DispatchBacklogReport) => void;
+  readonly renderTaskAction?: (title: string, sessionId: string, payload: unknown) => void;
 }
 
 const sectionLines = (title: string, rows: readonly string[]): readonly string[] => [
@@ -593,9 +624,180 @@ export function createTasksCommand(io: TasksCliIo): CliCommand<'tasks'> {
       }),
   ).pipe(Command.withDescription('Link parent, blocker, or hold relationships onto an existing task'));
 
+  const tasksBacklogCommand = Command.make(
+    'backlog',
+    {
+      repo: nonEmptyStringFlag('repo').pipe(
+        Flag.withDescription('Optional repository (owner/repo) filter'),
+        Flag.optional,
+      ),
+      limit: boundedIntFlag('limit', 1, 200).pipe(
+        Flag.withDescription('Maximum ready backlog items to fetch (1-200)'),
+        Flag.optional,
+      ),
+      tenant: nonEmptyStringFlag('tenant').pipe(
+        Flag.withDescription('Explicit Factory tenant ID override'),
+        Flag.optional,
+      ),
+      json: jsonFlag(),
+    },
+    (parsed) =>
+      effectFromAsync(async (): Promise<void> => {
+        if (io.listBacklog === undefined) {
+          throw new PermanentFactoryError('Factory backlog command is not configured');
+        }
+        const repo = optionToUndefined(parsed.repo);
+        const limit = optionToUndefined(parsed.limit);
+        const tenantId = optionToUndefined(parsed.tenant);
+        const report = await io.listBacklog({
+          ...(repo === undefined ? {} : { repo }),
+          ...(limit === undefined ? {} : { limit }),
+          ...(tenantId === undefined ? {} : { tenantId }),
+        });
+        if (parsed.json) {
+          io.writeStdout(`${JSON.stringify(report, null, 2)}\n`);
+        } else if (io.renderBacklog !== undefined) {
+          io.renderBacklog(report);
+        } else {
+          io.writeStdout(`${report.count} ready backlog task(s)\n`);
+        }
+      }),
+  ).pipe(Command.withDescription('List unclaimed ready tasks in the Factory backlog'));
+
+  const tasksDispatchCommand = Command.make(
+    'dispatch',
+    {
+      sessionId: Argument.String('session-id').pipe(
+        Argument.withDescription('Backlog session ID to dispatch onto a remote worker'),
+      ),
+      mode: Flag.Literals('mode', ['propose-patch', 'read-only', 'verify-only'] as const).pipe(
+        Flag.withDefault('propose-patch' as const),
+        Flag.withDescription('Execution mode for dispatched worker turn'),
+      ),
+      baseBranch: nonEmptyStringFlag('base-branch').pipe(
+        Flag.withDescription('Optional base branch override'),
+        Flag.optional,
+      ),
+      tenant: nonEmptyStringFlag('tenant').pipe(
+        Flag.withDescription('Explicit Factory tenant ID override'),
+        Flag.optional,
+      ),
+      json: jsonFlag(),
+    },
+    (parsed) =>
+      effectFromAsync(async (): Promise<void> => {
+        if (io.dispatchBacklog === undefined) {
+          throw new PermanentFactoryError('Factory dispatch command is not configured');
+        }
+        const baseBranch = optionToUndefined(parsed.baseBranch);
+        const tenantId = optionToUndefined(parsed.tenant);
+        const report = await io.dispatchBacklog({
+          sessionId: parsed.sessionId,
+          mode: parsed.mode,
+          ...(baseBranch === undefined ? {} : { baseBranch }),
+          ...(tenantId === undefined ? {} : { tenantId }),
+        });
+        if (parsed.json) {
+          io.writeStdout(`${JSON.stringify(report, null, 2)}\n`);
+        } else if (io.renderDispatched !== undefined) {
+          io.renderDispatched(report);
+        } else {
+          io.writeStdout(`Dispatched ${report.backlogSessionId} -> ${report.session.sessionId}\n`);
+        }
+      }),
+  ).pipe(Command.withDescription('Dispatch an unclaimed backlog session onto a Factory worker'));
+
+  const tasksClaimCommand = Command.make(
+    'claim',
+    {
+      sessionId: Argument.String('session-id').pipe(
+        Argument.withDescription('Backlog session ID to claim'),
+      ),
+      agentId: nonEmptyStringFlag('agent-id').pipe(
+        Flag.withDescription('Optional registered agent ID'),
+        Flag.optional,
+      ),
+      tenant: nonEmptyStringFlag('tenant').pipe(
+        Flag.withDescription('Explicit Factory tenant ID override'),
+        Flag.optional,
+      ),
+      json: jsonFlag(),
+    },
+    (parsed) =>
+      effectFromAsync(async (): Promise<void> => {
+        if (io.claimTask === undefined) {
+          throw new PermanentFactoryError('Factory claim command is not configured');
+        }
+        const agentId = optionToUndefined(parsed.agentId);
+        const tenantId = optionToUndefined(parsed.tenant);
+        const payload = await io.claimTask({
+          sessionId: parsed.sessionId,
+          ...(agentId === undefined ? {} : { agentId }),
+          ...(tenantId === undefined ? {} : { tenantId }),
+        });
+        if (parsed.json) {
+          io.writeStdout(`${JSON.stringify(payload, null, 2)}\n`);
+        } else if (io.renderTaskAction !== undefined) {
+          io.renderTaskAction('Claimed task', parsed.sessionId, payload);
+        } else {
+          io.writeStdout(`Claimed ${parsed.sessionId}\n`);
+        }
+      }),
+  ).pipe(Command.withDescription('Claim a ready backlog session via Factory MCP'));
+
+  const tasksAdvanceCommand = Command.make(
+    'advance',
+    {
+      sessionId: Argument.String('session-id').pipe(
+        Argument.withDescription('Claimed session ID to advance'),
+      ),
+      stage: Argument.String('stage').pipe(
+        Argument.withDescription('Target multiplayer task stage'),
+      ),
+      evidence: nonEmptyStringFlag('evidence').pipe(
+        Flag.withDescription('Optional verification evidence summary'),
+        Flag.optional,
+      ),
+      tenant: nonEmptyStringFlag('tenant').pipe(
+        Flag.withDescription('Explicit Factory tenant ID override'),
+        Flag.optional,
+      ),
+      json: jsonFlag(),
+    },
+    (parsed) =>
+      effectFromAsync(async (): Promise<void> => {
+        if (io.advanceTask === undefined) {
+          throw new PermanentFactoryError('Factory advance command is not configured');
+        }
+        const evidence = optionToUndefined(parsed.evidence);
+        const tenantId = optionToUndefined(parsed.tenant);
+        const payload = await io.advanceTask({
+          sessionId: parsed.sessionId,
+          stage: parsed.stage,
+          ...(evidence === undefined ? {} : { evidence }),
+          ...(tenantId === undefined ? {} : { tenantId }),
+        });
+        if (parsed.json) {
+          io.writeStdout(`${JSON.stringify(payload, null, 2)}\n`);
+        } else if (io.renderTaskAction !== undefined) {
+          io.renderTaskAction(`Advanced task → ${parsed.stage}`, parsed.sessionId, payload);
+        } else {
+          io.writeStdout(`Advanced ${parsed.sessionId} -> ${parsed.stage}\n`);
+        }
+      }),
+  ).pipe(Command.withDescription('Advance a claimed task stage via Factory MCP'));
+
   return Command.make('tasks', TASKS_LIST_FLAGS, handleListAction).pipe(
     Command.withDescription('List ready tasks, create new tasks, or link dependencies'),
-    Command.withSubcommands([tasksListCommand, tasksNewCommand, tasksLinkCommand]),
+    Command.withSubcommands([
+      tasksListCommand,
+      tasksNewCommand,
+      tasksLinkCommand,
+      tasksBacklogCommand,
+      tasksDispatchCommand,
+      tasksClaimCommand,
+      tasksAdvanceCommand,
+    ]),
   );
 }
 

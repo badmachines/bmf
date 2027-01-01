@@ -50,6 +50,7 @@ import { tenantIdSchema } from '../domain/tenant-schemas.js';
 import { parseGithubRepoSlugFromRemoteUrl } from '../lib/memory-sync-discovery.js';
 import {
   DEFAULT_FACTORY_URL,
+  ensureValidFactoryAuth,
   loadFactoryAuthState,
   normalizeFactoryServerUrl,
   type FactoryAuthOptions,
@@ -193,7 +194,7 @@ export interface DoctorSealCheckDetails {
 }
 
 /** Supported MCP client identifiers inspected read-only by `bmf doctor`. */
-export type DoctorMcpClientId = 'claude-code' | 'codex' | 'antigravity';
+export type DoctorMcpClientId = 'claude-code' | 'codex' | 'antigravity' | 'gemini-cli';
 
 /** Read-only presence status for one MCP client config (zero secrets or raw URLs). */
 export interface DoctorMcpClientStatus {
@@ -615,40 +616,77 @@ async function inspectSingleMcpClientConfig(params: {
   readonly client: DoctorMcpClientId;
   readonly displayName: string;
   readonly configPath: string;
+  readonly fallbackConfigPath?: string;
   readonly format: 'json' | 'toml';
   readonly targetHostname: string;
 }): Promise<DoctorMcpClientStatus> {
+  let activeConfigPath = params.configPath;
   let raw: string;
   try {
-    const stat = await fs.stat(params.configPath);
+    const stat = await fs.stat(activeConfigPath);
     if (!stat.isFile() || stat.size > MAX_MCP_CONFIG_BYTES) {
       return {
         client: params.client,
         displayName: params.displayName,
-        configPath: params.configPath,
+        configPath: activeConfigPath,
         exists: stat.isFile(),
         registered: false,
       };
     }
-    raw = await fs.readFile(params.configPath, 'utf8');
+    raw = await fs.readFile(activeConfigPath, 'utf8');
   } catch (err) {
-    if (isErrnoCode(err, 'ENOENT')) {
+    if (isErrnoCode(err, 'ENOENT') && params.fallbackConfigPath !== undefined) {
+      try {
+        const fallbackStat = await fs.stat(params.fallbackConfigPath);
+        if (fallbackStat.isFile() && fallbackStat.size <= MAX_MCP_CONFIG_BYTES) {
+          activeConfigPath = params.fallbackConfigPath;
+          raw = await fs.readFile(activeConfigPath, 'utf8');
+        } else {
+          return {
+            client: params.client,
+            displayName: params.displayName,
+            configPath: params.configPath,
+            exists: false,
+            registered: false,
+          };
+        }
+      } catch (fallbackErr) {
+        if (isErrnoCode(fallbackErr, 'ENOENT')) {
+          return {
+            client: params.client,
+            displayName: params.displayName,
+            configPath: params.configPath,
+            exists: false,
+            registered: false,
+          };
+        }
+        return {
+          client: params.client,
+          displayName: params.displayName,
+          configPath: params.fallbackConfigPath,
+          exists: true,
+          registered: false,
+          parseError: true,
+        };
+      }
+    } else if (isErrnoCode(err, 'ENOENT')) {
       return {
         client: params.client,
         displayName: params.displayName,
-        configPath: params.configPath,
+        configPath: activeConfigPath,
         exists: false,
         registered: false,
       };
+    } else {
+      return {
+        client: params.client,
+        displayName: params.displayName,
+        configPath: activeConfigPath,
+        exists: true,
+        registered: false,
+        parseError: true,
+      };
     }
-    return {
-      client: params.client,
-      displayName: params.displayName,
-      configPath: params.configPath,
-      exists: true,
-      registered: false,
-      parseError: true,
-    };
   }
 
   let parsedRaw: unknown;
@@ -689,7 +727,8 @@ async function inspectSingleMcpClientConfig(params: {
       }
       break;
     }
-    case 'antigravity': {
+    case 'antigravity':
+    case 'gemini-cli': {
       const parsed = antigravityConfigSchema.safeParse(parsedRaw);
       if (parsed.success) {
         matchedBy = matchMcpServersMap(parsed.data.mcpServers, params.targetHostname);
@@ -705,7 +744,7 @@ async function inspectSingleMcpClientConfig(params: {
   return {
     client: params.client,
     displayName: params.displayName,
-    configPath: params.configPath,
+    configPath: activeConfigPath,
     exists: true,
     registered: matchedBy !== undefined,
     ...(matchedBy === undefined ? {} : { matchedBy }),
@@ -942,27 +981,74 @@ async function runAuthCheck(params: {
     if (stored.expiresAt !== undefined) {
       const expiresMs = Date.parse(stored.expiresAt);
       if (!Number.isFinite(expiresMs) || expiresMs <= params.nowMs()) {
-        return {
-          tenants: [],
-          authCheck: {
-            id: 'auth',
-            label: 'Auth & Identity',
-            status: 'fail',
-            summary: `Saved bmf session expired at ${stored.expiresAt}`,
-            fix: 'bmf auth login',
-            durationMs: duration(),
-            details: {
-              authenticated: false,
-              tokenSource,
-              tokenStatus: 'expired',
-              expiresAt: stored.expiresAt,
+        if (stored.refreshToken !== undefined && stored.refreshToken.trim().length > 0) {
+          try {
+            const refreshed = await runWithTimeout(
+              params.timeoutMs,
+              'auth token refresh',
+              (): Promise<{ readonly auth: StoredFactoryAuth }> =>
+                ensureValidFactoryAuth({
+                  env: params.env,
+                  homeDir: params.homeDir,
+                  fetchFn: params.fetchFn,
+                  nowMs: params.nowMs,
+                  serverUrl: params.explicitServerUrl ?? stored.serverUrl,
+                }),
+              params.signal,
+            );
+            params.secretValues.add(refreshed.auth.accessToken);
+            if (refreshed.auth.refreshToken !== undefined) {
+              params.secretValues.add(refreshed.auth.refreshToken);
+            }
+            if (refreshed.auth.clientSecret !== undefined) {
+              params.secretValues.add(refreshed.auth.clientSecret);
+            }
+            expiresAt = refreshed.auth.expiresAt;
+            accessToken = refreshed.auth.accessToken;
+          } catch {
+            return {
+              tenants: [],
+              authCheck: {
+                id: 'auth',
+                label: 'Auth & Identity',
+                status: 'fail',
+                summary: `Saved bmf session expired at ${stored.expiresAt}`,
+                fix: 'bmf auth login',
+                durationMs: duration(),
+                details: {
+                  authenticated: false,
+                  tokenSource,
+                  tokenStatus: 'expired',
+                  expiresAt: stored.expiresAt,
+                },
+              },
+            };
+          }
+        } else {
+          return {
+            tenants: [],
+            authCheck: {
+              id: 'auth',
+              label: 'Auth & Identity',
+              status: 'fail',
+              summary: `Saved bmf session expired at ${stored.expiresAt}`,
+              fix: 'bmf auth login',
+              durationMs: duration(),
+              details: {
+                authenticated: false,
+                tokenSource,
+                tokenStatus: 'expired',
+                expiresAt: stored.expiresAt,
+              },
             },
-          },
-        };
+          };
+        }
+      } else {
+        accessToken = stored.accessToken;
       }
+    } else {
+      accessToken = stored.accessToken;
     }
-
-    accessToken = stored.accessToken;
   }
 
   const headers: Record<string, string> = {
@@ -1917,6 +2003,7 @@ async function runMcpClientsCheck(params: {
     readonly client: DoctorMcpClientId;
     readonly displayName: string;
     readonly configPath: string;
+    readonly fallbackConfigPath?: string;
     readonly format: 'json' | 'toml';
   }[] = [
     {
@@ -1934,7 +2021,14 @@ async function runMcpClientsCheck(params: {
     {
       client: 'antigravity',
       displayName: 'Antigravity',
-      configPath: path.join(params.homeDir, '.gemini', 'antigravity-cli', 'mcp_config.json'),
+      configPath: path.join(params.homeDir, '.gemini', 'config', 'mcp_config.json'),
+      fallbackConfigPath: path.join(params.homeDir, '.gemini', 'antigravity-cli', 'mcp_config.json'),
+      format: 'json',
+    },
+    {
+      client: 'gemini-cli',
+      displayName: 'Gemini CLI',
+      configPath: path.join(params.homeDir, '.gemini', 'settings.json'),
       format: 'json',
     },
   ];

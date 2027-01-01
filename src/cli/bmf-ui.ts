@@ -44,6 +44,11 @@ import {
   type FactoryIngestReport,
 } from './factory-ingest.js';
 import type {
+  BacklogSessionItem,
+  DispatchBacklogReport,
+  ListFactoryBacklogReport,
+} from './factory-backlog.js';
+import type {
   BmfDoctorReport,
   DoctorCheckStatus,
 } from './factory-doctor.js';
@@ -1250,24 +1255,50 @@ export function renderPlatformQueuesCard(ui: BmfUi, report: BmfPlatformQueuesRep
     ['Task queue', colors.bold(report.taskQueue)],
     [
       'Running',
-      report.runningCount > 0 ? colors.cyan(String(report.runningCount)) : colors.dim('0'),
+      report.runningCount > 0
+        ? colors.cyan(String(report.runningCount))
+        : colors.dim('Idle (0 active workflows)'),
     ],
   ];
 
   const sections: string[] = [formatAlignedRows(rows, colors)];
-  if (report.workflows.length === 0) {
-    sections.push('', colors.dim('No running workflows on this task queue.'));
+  const activeWorkflows = report.workflows.filter(
+    (wf): boolean => wf.status.toUpperCase() === 'RUNNING',
+  );
+  const completedWorkflows = report.workflows.filter(
+    (wf): boolean => wf.status.toUpperCase() !== 'RUNNING',
+  );
+
+  if (activeWorkflows.length === 0 && completedWorkflows.length === 0) {
+    sections.push('', colors.dim('No workflows on this task queue.'));
   } else {
-    const workflowRows = report.workflows.slice(0, 20).map(
-      (wf): readonly [string, string] => [
-        wf.workflowId,
-        `${wf.workflowType} · ${colors.cyan(wf.status)} · ${colors.dim(wf.startedAt)}`,
-      ],
-    );
-    if (report.workflows.length > 20) {
-      workflowRows.push([colors.dim(`+${report.workflows.length - 20} more`), '']);
+    if (activeWorkflows.length > 0) {
+      const activeRows = activeWorkflows.slice(0, 20).map(
+        (wf): readonly [string, string] => [
+          wf.workflowId,
+          `${wf.workflowType} · ${colors.cyan(wf.status)} · ${colors.dim(wf.startedAt)}`,
+        ],
+      );
+      if (activeWorkflows.length > 20) {
+        activeRows.push([colors.dim(`+${activeWorkflows.length - 20} more`), '']);
+      }
+      sections.push('', colors.bold('Active workflows'), formatAlignedRows(activeRows, colors));
     }
-    sections.push('', colors.bold('Workflows'), formatAlignedRows(workflowRows, colors));
+    if (completedWorkflows.length > 0) {
+      const recentCompleted = completedWorkflows
+        .toSorted((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))
+        .slice(0, 5);
+      const completedRows = recentCompleted.map(
+        (wf): readonly [string, string] => [
+          wf.workflowId,
+          `${wf.workflowType} · ${colors.dim(wf.status)} · ${colors.dim(wf.startedAt)}`,
+        ],
+      );
+      if (completedWorkflows.length > 5) {
+        completedRows.push([colors.dim(`+${completedWorkflows.length - 5} earlier`), '']);
+      }
+      sections.push('', colors.bold('Recent completed'), formatAlignedRows(completedRows, colors));
+    }
   }
 
   ui.note(
@@ -1720,11 +1751,13 @@ export function renderTasksReport(
       : frontier.ready.map((item): string => formatTaskReadyLine(item, colors)).join('\n'),
   );
 
-  if (frontier.unlinked.length > 0) {
+  const readyIds = new Set(frontier.ready.map((item) => item.id));
+  const uniqueUnlinked = frontier.unlinked.filter((item) => !readyIds.has(item.id));
+  if (uniqueUnlinked.length > 0) {
     sections.push(
       '',
-      colors.bold(`Unlinked (${frontier.unlinked.length})`),
-      frontier.unlinked.map((item): string => formatTaskReadyLine(item, colors)).join('\n'),
+      colors.bold(`Unlinked (${uniqueUnlinked.length})`),
+      uniqueUnlinked.map((item): string => formatTaskReadyLine(item, colors)).join('\n'),
     );
   }
 
@@ -1996,4 +2029,57 @@ export function renderUpdateSummary(ui: BmfUi, report: BmfUpdateReport): void {
       : [['SHA-256', colors.dim(report.sha256.slice(0, 16))] as const]),
   ];
   ui.note(formatAlignedRows(rows, colors), `bmf update · ${report.repo}`);
+}
+
+/** Renders the unclaimed Factory backlog list for `bmf tasks backlog`. */
+export function renderTasksBacklogCard(ui: BmfUi, report: ListFactoryBacklogReport): void {
+  const { colors } = ui;
+  if (report.sessions.length === 0) {
+    ui.note(
+      colors.dim('No ready backlog tasks.'),
+      `Factory backlog · ${formatDisplayHost(report.serverUrl)}`,
+    );
+    return;
+  }
+  const rows = report.sessions.map((item: BacklogSessionItem): readonly [string, string] => {
+    const label = item.title ?? `${item.repo} (${item.phase}/${item.stage})`;
+    return [
+      item.sessionId,
+      `${colors.bold(label)} · ${colors.dim(item.repo)} · ${colors.green(item.stage)}`,
+    ];
+  });
+  ui.note(
+    formatAlignedRows(rows, colors),
+    `Factory backlog (${report.count}) · ${formatDisplayHost(report.serverUrl)}`,
+  );
+}
+
+/** Renders the dispatched child session card for `bmf tasks dispatch`. */
+export function renderTasksDispatchCard(ui: BmfUi, report: DispatchBacklogReport): void {
+  const { colors } = ui;
+  const rows: (readonly [string, string])[] = [
+    ['Backlog ID', colors.dim(report.backlogSessionId)],
+    ['Session ID', colors.bold(report.session.sessionId)],
+    ['Repo', report.session.repo],
+    ['Phase', colors.cyan(report.session.phase)],
+    ...(report.session.temporalWorkflowId
+      ? [['Workflow', colors.dim(report.session.temporalWorkflowId)] as const]
+      : []),
+  ];
+  ui.note(formatAlignedRows(rows, colors), 'Dispatched to worker');
+}
+
+/** Renders a concise confirmation card for `bmf tasks claim` and `bmf tasks advance`. */
+export function renderTasksActionCard(
+  ui: BmfUi,
+  title: string,
+  sessionId: string,
+  payload: unknown,
+): void {
+  const { colors } = ui;
+  const summary =
+    typeof payload === 'object' && payload !== null && !Array.isArray(payload)
+      ? JSON.stringify(payload, null, 2).slice(0, 600)
+      : String(payload);
+  ui.note(`${colors.bold(sessionId)}\n${colors.dim(summary)}`, title);
 }

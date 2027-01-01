@@ -233,6 +233,7 @@ async function writeMcpConfigs(
     readonly claude?: boolean;
     readonly codex?: boolean;
     readonly antigravity?: boolean;
+    readonly geminiCli?: boolean;
     readonly secretSentinel?: string;
   } = {},
 ): Promise<void> {
@@ -294,6 +295,27 @@ async function writeMcpConfigs(
       'utf8',
     );
   }
+  if (options.geminiCli === true) {
+    await fs.mkdir(path.join(homeDir, '.gemini'), { recursive: true });
+    await fs.writeFile(
+      path.join(homeDir, '.gemini', 'settings.json'),
+      JSON.stringify(
+        {
+          mcpServers: {
+            'badmachines-factory': {
+              url: 'https://factory.badmachines.ai/v1/mcp',
+              headers: {
+                Authorization: `Bearer ${secret}_gemini`,
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+  }
 }
 
 function findCheck(
@@ -313,7 +335,12 @@ describe('bmf doctor full-stack diagnostics', () => {
       await fs.mkdir(homeDir, { recursive: true });
       await createExecutableStub(binDir, 'nbx-agent');
       await createExecutableStub(binDir, 'codex');
-      await writeMcpConfigs(homeDir, { claude: true, codex: true, antigravity: true });
+      await writeMcpConfigs(homeDir, {
+        claude: true,
+        codex: true,
+        antigravity: true,
+        geminiCli: true,
+      });
 
       const env: Record<string, string> = {
         HOME: homeDir,
@@ -371,7 +398,12 @@ describe('bmf doctor full-stack diagnostics', () => {
       assert.ok(ttyOut.includes('badmachines/factory'));
       assert.ok(ttyOut.includes('nbx-agent, codex · auto: nbx-agent'));
       assert.ok(ttyOut.includes('seal 0.5.0'));
-      assert.ok(ttyOut.includes('Registered in Claude Code, Codex, Antigravity (3/3)'));
+      assert.ok(
+        ttyOut
+          .replaceAll(/[│\r\n]+/g, ' ')
+          .replaceAll(/\s+/g, ' ')
+          .includes('Registered in Claude Code, Codex, Antigravity, Gemini CLI (4/4)'),
+      );
       assert.ok(!ttyOut.includes('Fix:'), 'All-green card must omit Fix footer');
       assert.ok(!ttyOut.includes('bfwrk_valid_test_token_all_green'));
     });
@@ -863,7 +895,7 @@ describe('bmf doctor full-stack diagnostics', () => {
     });
   });
 
-  it('stays strictly read-only on expired auth.json (no lockfile, no token refresh, no file deletion)', async () => {
+  it('stays strictly read-only on expired auth.json without refreshToken (no lockfile, no token refresh, no file deletion)', async () => {
     await withTempDir(async (tmpDir) => {
       const homeDir = path.join(tmpDir, 'home');
       const binDir = path.join(tmpDir, 'bin');
@@ -878,7 +910,6 @@ describe('bmf doctor full-stack diagnostics', () => {
           authorizationServerUrl: 'https://auth.example.test',
           clientId: 'client_readonly_test',
           accessToken: ['dummy', 'expired', 'access', '777777'].join('_'),
-          refreshToken: ['dummy', 'expired', 'refresh', '888888'].join('_'),
           tokenType: 'Bearer',
           expiresAt: '2020-01-01T00:00:00.000Z',
           email: 'dev@badmachines.ai',
