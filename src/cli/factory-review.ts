@@ -51,7 +51,7 @@ import {
   parseBoundedAgentJson,
   type MappedFactoryFinding,
 } from '../contracts/agent-handoff.js';
-import { normalizeRepoPath } from '../domain/path-policy.js';
+import { isSensitiveReadBlockedPath, normalizeRepoPath } from '../domain/path-policy.js';
 import {
   computePrDeltaDigest,
   countPrepushBlockingFindings,
@@ -1336,6 +1336,15 @@ export async function writePriorActionRequiredReceipt(params: {
     );
   }
   const receipt = parsedReceipt.data;
+  const passingCachePath = resolveLocalReceiptCachePath({
+    repo: receipt.repo,
+    treeSha: receipt.treeSha,
+    ...(params.env === undefined ? {} : { env: params.env }),
+    ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
+  });
+  await fs.unlink(passingCachePath).catch((): void => {
+    // Missing passing cache entry is expected when no prior pass existed for this tree.
+  });
   const targetPaths: string[] = [];
   if (params.branch !== undefined && params.branch.trim().length > 0) {
     targetPaths.push(
@@ -1385,15 +1394,6 @@ export async function writePriorActionRequiredReceipt(params: {
       await writePriorReceiptFileAtomic(targetPath, serialized);
     });
   }
-  const passingCachePath = resolveLocalReceiptCachePath({
-    repo: receipt.repo,
-    treeSha: receipt.treeSha,
-    ...(params.env === undefined ? {} : { env: params.env }),
-    ...(params.homeDir === undefined ? {} : { homeDir: params.homeDir }),
-  });
-  await fs.unlink(passingCachePath).catch((): void => {
-    // Missing passing cache entry is expected when no prior pass existed for this tree.
-  });
   return targetPaths;
 }
 
@@ -1469,7 +1469,7 @@ export async function readPriorActionRequiredReceipt(params: {
   const normalizedBaseSha =
     params.baseSha === undefined ? undefined : validateGitSha(params.baseSha, 'baseSha');
 
-  // Always prefer an exact-PR record when prNumber is known.
+  const eligible: PriorActionRequiredReceiptEntry[] = [];
   if (params.prNumber !== undefined && Number.isSafeInteger(params.prNumber) && params.prNumber >= 1) {
     const prPath = resolvePriorActionRequiredCachePath({
       repo: normalizedRepo,
@@ -1479,7 +1479,7 @@ export async function readPriorActionRequiredReceipt(params: {
     });
     const prEntry = await readSinglePriorReceiptFile(prPath, normalizedRepo, nowMs);
     if (prEntry !== null) {
-      return prEntry;
+      eligible.push(prEntry);
     }
   }
 
@@ -1492,27 +1492,27 @@ export async function readPriorActionRequiredReceipt(params: {
     });
     const branchEntry = await readSinglePriorReceiptFile(branchPath, normalizedRepo, nowMs);
     if (branchEntry !== null) {
-      // Never reuse a branch record stamped for a different known PR.
-      if (
+      const otherPr =
         params.prNumber !== undefined &&
         branchEntry.prNumber !== undefined &&
-        branchEntry.prNumber !== params.prNumber
-      ) {
-        return null;
-      }
-      // If current PR is unknown and branch record belongs to a PR, require baseSha continuity.
-      if (
+        branchEntry.prNumber !== params.prNumber;
+      const baseMismatch =
         params.prNumber === undefined &&
         branchEntry.prNumber !== undefined &&
         normalizedBaseSha !== undefined &&
-        branchEntry.baseSha !== normalizedBaseSha
-      ) {
-        return null;
+        branchEntry.baseSha !== normalizedBaseSha;
+      if (!otherPr && !baseMismatch) {
+        eligible.push(branchEntry);
       }
-      return branchEntry;
     }
   }
-  return null;
+
+  if (eligible.length === 0) {
+    return null;
+  }
+  return eligible.reduce((best, candidate): PriorActionRequiredReceiptEntry =>
+    Date.parse(candidate.recordedAt) > Date.parse(best.recordedAt) ? candidate : best,
+  );
 }
 
 /**
@@ -1632,27 +1632,6 @@ async function captureDeltaReviewDiff(params: {
   readonly env: Readonly<Record<string, string | undefined>>;
 }): Promise<{ readonly incrementalDiff: string; readonly deltaTouchedPaths: readonly string[] }> {
   const gitEnv = buildScrubbedEnv(params.env);
-  const diffRes = await params.runner({
-    bin: 'git',
-    argv: [
-      ...SAFE_GIT_ARGS,
-      'diff',
-      '--no-ext-diff',
-      params.previousTreeSha,
-      params.headTreeSha,
-    ],
-    cwd: params.checkoutDir,
-    env: gitEnv,
-    timeoutMs: GIT_INSPECT_TIMEOUT_MS,
-  });
-  if (diffRes.exitCode !== 0) {
-    throw new PermanentFactoryError(
-      formatProcessFailure(
-        `git diff ${params.previousTreeSha.slice(0, 12)} ${params.headTreeSha.slice(0, 12)}`,
-        diffRes,
-      ),
-    );
-  }
   const rawRes = await params.runner({
     bin: 'git',
     argv: [
@@ -1669,13 +1648,57 @@ async function captureDeltaReviewDiff(params: {
     env: gitEnv,
     timeoutMs: GIT_INSPECT_TIMEOUT_MS,
   });
-  const deltaTouchedPaths =
-    rawRes.exitCode === 0
-      ? parseGitDiffRawZeroOutput(rawRes.stdout)
-          .map((entry): string => entry.path)
-          .toSorted((left, right): number => (left < right ? -1 : left > right ? 1 : 0))
-      : [];
-  const rawDiff = diffRes.stdout;
+  if (rawRes.exitCode !== 0) {
+    throw new PermanentFactoryError(
+      formatProcessFailure(
+        `git diff --raw ${params.previousTreeSha.slice(0, 12)} ${params.headTreeSha.slice(0, 12)}`,
+        rawRes,
+      ),
+    );
+  }
+  const deltaTouchedPaths = parseGitDiffRawZeroOutput(rawRes.stdout)
+    .map((entry): string => entry.path)
+    .toSorted((left, right): number => (left < right ? -1 : left > right ? 1 : 0));
+
+  const allowedPaths = deltaTouchedPaths.filter(
+    (entry): boolean => !isSensitiveReadBlockedPath(entry),
+  );
+  const excludedCount = deltaTouchedPaths.length - allowedPaths.length;
+  if (deltaTouchedPaths.length > 0 && allowedPaths.length === 0) {
+    return {
+      incrementalDiff: `(${String(excludedCount)} changed path(s) excluded by sensitive-path read policy)\n`,
+      deltaTouchedPaths,
+    };
+  }
+
+  const diffArgv = [
+    ...SAFE_GIT_ARGS,
+    'diff',
+    '--no-ext-diff',
+    params.previousTreeSha,
+    params.headTreeSha,
+    ...(allowedPaths.length > 0 && excludedCount > 0 ? ['--', ...allowedPaths] : []),
+  ];
+  const diffRes = await params.runner({
+    bin: 'git',
+    argv: diffArgv,
+    cwd: params.checkoutDir,
+    env: gitEnv,
+    timeoutMs: GIT_INSPECT_TIMEOUT_MS,
+  });
+  if (diffRes.exitCode !== 0) {
+    throw new PermanentFactoryError(
+      formatProcessFailure(
+        `git diff ${params.previousTreeSha.slice(0, 12)} ${params.headTreeSha.slice(0, 12)}`,
+        diffRes,
+      ),
+    );
+  }
+  const policyNote =
+    excludedCount > 0
+      ? `[${String(excludedCount)} sensitive path(s) omitted from inline diff by read policy]\n`
+      : '';
+  const rawDiff = `${policyNote}${diffRes.stdout}`;
   const incrementalDiff =
     rawDiff.length > MAX_DELTA_REVIEW_DIFF_CHARS
       ? `${rawDiff.slice(0, MAX_DELTA_REVIEW_DIFF_CHARS - 128)}\n... [incremental diff truncated at ${String(MAX_DELTA_REVIEW_DIFF_CHARS)} chars; original length ${String(rawDiff.length)} chars]\n`
@@ -1889,9 +1912,26 @@ async function resolveDeltaReviewContext(params: {
     };
   }
   if (options.round === 1) {
+    const superseded = await readPriorActionRequiredReceipt({
+      repo: localCtx.repo,
+      ...(branch === undefined ? {} : { branch }),
+      ...(prNumber === undefined ? {} : { prNumber }),
+      baseSha: localCtx.baseSha,
+      nowMs,
+      env,
+      ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+    });
     return {
       scopeMode: 'full',
       effectiveRound: 1,
+      ...(superseded === null
+        ? {}
+        : {
+            supersededTreeSha: superseded.treeSha,
+            ...(superseded.generationId === undefined
+              ? {}
+              : { supersededGenerationId: superseded.generationId }),
+          }),
       carriedFindings: options.carriedFindings ?? [],
       touchedPaths: localCtx.touchedPaths,
       fallbackReason: 'explicit_round_1',
@@ -1997,6 +2037,17 @@ async function resolveDeltaReviewContext(params: {
       touchedPaths: localCtx.touchedPaths,
       fallbackReason: 'no_prior_receipt',
       fallbackDetail: `No prior action_required receipt found for ${scopeChecked}; running full review${noteSuffix}.`,
+    };
+  }
+
+  if (mode === 'local' && priorReceiptSource === 'explicit' && carriedFindings.length === 0) {
+    return {
+      scopeMode: 'full',
+      effectiveRound: 1,
+      carriedFindings: [],
+      touchedPaths: localCtx.touchedPaths,
+      fallbackReason: 'no_prior_receipt',
+      fallbackDetail: `No matching prior action_required receipt or carried findings found for explicit tree ${previousTreeSha.slice(0, 12)}; running full review.`,
     };
   }
 
@@ -3500,7 +3551,7 @@ export function createLocalReviewerAdapter(
   return {
     id: adapterId,
     kind: nonNbxKind,
-    supportsDeltaReview: true,
+    supportsDeltaReview: nonNbxKind !== 'agy-lens',
     review: async (
       request: ReviewRequest,
       signal?: AbortSignal,
