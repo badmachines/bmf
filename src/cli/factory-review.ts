@@ -3789,6 +3789,16 @@ async function detectCurrentPrNumber(params: {
   if (params.env['PATH'] === undefined || params.env['PATH'].trim().length === 0) {
     return undefined;
   }
+  // Avoid invoking `gh` without HOME (or explicit XDG state/data dirs): newer gh builds
+  // fall back to creating relative `.local/` inside `cwd`, dirtying the git worktree.
+  const hasHome = params.env['HOME'] !== undefined && params.env['HOME'].trim().length > 0;
+  const hasXdgState =
+    params.env['XDG_STATE_HOME'] !== undefined && params.env['XDG_STATE_HOME'].trim().length > 0;
+  const hasXdgData =
+    params.env['XDG_DATA_HOME'] !== undefined && params.env['XDG_DATA_HOME'].trim().length > 0;
+  if (!hasHome && !(hasXdgState && hasXdgData)) {
+    return undefined;
+  }
   try {
     const ghEnv: Record<string, string> = buildScrubbedEnv(params.env);
     for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR', 'GH_HOST', 'XDG_CONFIG_HOME'] as const) {
